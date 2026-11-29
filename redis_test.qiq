@@ -1,0 +1,586 @@
+// Tests for the client. The ones that need a server use REDIS_URL
+// (redis://localhost:6379 when it isn't set), and are skipped when it can't
+// be reached. They only touch keys that start with "qiqtest:".
+
+import Test from "std/testing";
+import getenv from "std/os";
+import spawn, launch, Task, Job, with_timeout, TimeoutException from "std/async";
+import usleep from "std/time";
+import Redis, Reply, ReplyType, RedisException, Pipeline, Connection, Subscription, Message, KeyScan, Buffer, format_double, parse_options, Options from "github.com/qiq-dev/redis";
+
+function server_url(): string {
+    return getenv("REDIS_URL") ?? "redis://localhost:6379";
+}
+
+// --- Without a server
+
+function test_encodes_commands(Test t): void {
+    Buffer buffer = new Buffer();
+    buffer->add(["SET", "key", "héllo"]);
+    buffer->add(["GET", ""]);
+    t->equal(buffer->text(), "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$6\r\nhéllo\r\n*2\r\n$3\r\nGET\r\n$0\r\n\r\n");
+    t->equal(buffer->count(), 2);
+}
+
+function test_encodes_byte_commands_after_text(Test t): void {
+    Buffer buffer = new Buffer();
+    buffer->add(["PING"]);
+    buffer->addBytes([string_to_bytes("ECHO"), string_to_bytes("ab")]);
+    buffer->add(["PING"]);
+    t->equal(buffer->text(), "*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nECHO\r\n$2\r\nab\r\n*1\r\n$4\r\nPING\r\n");
+    t->equal(buffer->count(), 3);
+}
+
+function test_rejects_null_arguments(Test t): void {
+    t->throws(function(): void {
+        Buffer buffer = new Buffer();
+        buffer->add(["GET", null]);
+    }, "InvalidArgumentException");
+}
+
+function test_formats_doubles_exactly(Test t): void {
+    t->equal(format_double(1.0), "1");
+    t->equal(format_double(2.5), "2.5");
+    t->equal(format_double(0.1), "0.1");
+    t->equal(format_double(0.1 + 0.2), "0.30000000000000004");
+    t->equal(format_double(1.0 / 0.0), "+inf");
+    t->equal(format_double(-1.0 / 0.0), "-inf");
+}
+
+function test_parses_urls(Test t): void {
+    Options plain = parse_options("redis://localhost:6379", 10, 30);
+    t->equal(plain->host, "localhost");
+    t->equal(plain->port, 6379);
+    t->isFalse(plain->tls);
+    t->equal(plain->password, null);
+    t->equal(plain->db, 0);
+
+    Options full = parse_options("rediss://ada:s%40cret@cache.example.com:6380/3", 4, 5);
+    t->equal(full->host, "cache.example.com");
+    t->equal(full->port, 6380);
+    t->isTrue(full->tls);
+    t->equal(full->user, "ada");
+    t->equal(full->password, "s@cret");
+    t->equal(full->db, 3);
+    t->equal(full->poolSize, 4);
+    t->equal(full->timeout, 5);
+
+    Options passwordOnly = parse_options("redis://:secret@host", 10, 30);
+    t->equal(passwordOnly->user, null);
+    t->equal(passwordOnly->password, "secret");
+    t->equal(passwordOnly->port, 6379);
+
+    t->throws(fn() => parse_options("http://localhost", 10, 30), "InvalidArgumentException");
+    t->throws(fn() => parse_options("redis://localhost/abc", 10, 30), "InvalidArgumentException");
+    t->throws(fn() => parse_options("redis://localhost", 0, 30), "InvalidArgumentException");
+}
+
+function test_reply_conversions(Test t): void {
+    Reply number = new Reply(ReplyType::Integer, number: 42);
+    t->equal(number->asInt(), 42);
+    t->equal(number->asString(), "42");
+    t->isTrue(number->asBool());
+    Reply text = new Reply(ReplyType::Bulk, data: string_to_bytes("3.5"));
+    t->near(text->asDouble(), 3.5);
+    t->throws(fn() => text->asInt(), "RedisException");
+    Reply nil = new Reply(ReplyType::Nil);
+    t->isTrue(nil->isNull());
+    t->equal(nil->asString(), null);
+    t->equal(nil->asIntOrNull(), null);
+    t->throws(fn() => nil->asInt(), "RedisException");
+    byte[] raw = [0, 255];
+    Reply binary = new Reply(ReplyType::Bulk, data: raw);
+    t->throws(fn() => binary->asString(), "RedisException");
+    t->equal(binary->asBytes(), raw);
+    Reply list = new Reply(ReplyType::Array, items: [text, nil, number]);
+    t->equal(list->asStrings(), ["3.5", null, "42"]);
+    t->equal(to_string(list), "[\"3.5\", (nil), (integer) 42]");
+    t->throws(fn() => list->asString(), "RedisException");
+    Reply error = new Reply(ReplyType::Error, "WRONGTYPE Operation against a key holding the wrong kind of value");
+    t->isTrue(error->isError());
+    try {
+        error->asString();
+        t->fail("expected RedisException");
+    } catch (RedisException e) {
+        t->equal(e->kind(), "WRONGTYPE");
+    }
+}
+
+// --- With a server
+
+class RedisTest {
+    protected Redis redis;
+
+    function setUp(): void {
+        try {
+            this->redis = Redis::connect(server_url(), poolSize: 4, timeout: 5);
+        } catch (NetworkException e) {
+            this->redis = null;
+        }
+        if (this->redis != null) {
+            this->clean();
+        }
+    }
+
+    function tearDown(): void {
+        if (this->redis != null) {
+            this->clean();
+            this->redis->close();
+        }
+    }
+
+    private function clean(): void {
+        string[] keys = this->redis->scan("qiqtest:*", count: 1000)->toArray();
+        if (len(keys) > 0) {
+            this->redis->del(...keys);
+        }
+    }
+
+    // Skips the test when there's no server.
+    protected function need(Test t): Redis {
+        if (this->redis == null) {
+            t->skip("no Redis server at " + server_url());
+        }
+        return this->redis;
+    }
+
+    public function test_strings(Test t): void {
+        Redis r = this->need(t);
+        t->equal(r->get("qiqtest:missing"), null);
+        t->isTrue(r->set("qiqtest:a", "héllo wörld"));
+        t->equal(r->get("qiqtest:a"), "héllo wörld");
+        t->equal(r->strlen("qiqtest:a"), 13);
+        t->equal(r->append("qiqtest:a", "!"), 14);
+        t->equal(r->getDel("qiqtest:a"), "héllo wörld!");
+        t->equal(r->exists("qiqtest:a"), 0);
+
+        t->isTrue(r->set("qiqtest:once", "1", nx: true));
+        t->isFalse(r->set("qiqtest:once", "2", nx: true));
+        t->isFalse(r->set("qiqtest:absent", "x", xx: true));
+        t->equal(r->get("qiqtest:once"), "1");
+
+        r->set("qiqtest:ttl", "x", ex: 100);
+        int ttl = r->ttl("qiqtest:ttl");
+        t->isTrue(ttl > 90 && ttl <= 100, f"ttl {ttl}");
+        r->set("qiqtest:ttl", "y", keepTtl: true);
+        t->isTrue(r->ttl("qiqtest:ttl") > 0);
+        r->set("qiqtest:pttl", "x", px: 50000);
+        t->isTrue(r->pttl("qiqtest:pttl") > 40000);
+
+        r->mset({"qiqtest:m1" => "one", "qiqtest:m2" => "two"});
+        t->equal(r->mget("qiqtest:m1", "qiqtest:nope", "qiqtest:m2"), ["one", null, "two"]);
+
+        t->equal(r->incr("qiqtest:n"), 1);
+        t->equal(r->incrBy("qiqtest:n", 10), 11);
+        t->equal(r->decr("qiqtest:n"), 10);
+        t->equal(r->decrBy("qiqtest:n", 4), 6);
+        t->near(r->incrByFloat("qiqtest:n", 0.5), 6.5);
+    }
+
+    public function test_binary_values(Test t): void {
+        Redis r = this->need(t);
+        byte[] data = [0, 1, 13, 10, 255, 128, 36];
+        t->isTrue(r->setBytes("qiqtest:bin", data));
+        t->equal(r->getBytes("qiqtest:bin"), data);
+        t->equal(r->strlen("qiqtest:bin"), 7);
+        t->throws(fn() => r->get("qiqtest:bin"), "RedisException");
+        Reply echoed = r->commandBytes(string_to_bytes("ECHO"), data);
+        t->equal(echoed->asBytes(), data);
+        t->equal(r->getBytes("qiqtest:none"), null);
+    }
+
+    public function test_keys(Test t): void {
+        Redis r = this->need(t);
+        r->set("qiqtest:k1", "v");
+        r->set("qiqtest:k2", "v");
+        t->equal(r->exists("qiqtest:k1", "qiqtest:k2", "qiqtest:k3"), 2);
+        t->equal(r->type("qiqtest:k1"), "string");
+        t->equal(r->type("qiqtest:k3"), "none");
+        t->equal(r->ttl("qiqtest:k1"), -1);
+        t->equal(r->ttl("qiqtest:k3"), -2);
+        t->isTrue(r->expire("qiqtest:k1", 100));
+        t->isFalse(r->expire("qiqtest:k3", 100));
+        t->isTrue(r->persist("qiqtest:k1"));
+        t->equal(r->ttl("qiqtest:k1"), -1);
+        r->rename("qiqtest:k1", "qiqtest:k3");
+        t->isFalse(r->renameNx("qiqtest:k2", "qiqtest:k3"));
+        string[] keys = r->keys("qiqtest:k*");
+        keys = sort(keys);
+        t->equal(keys, ["qiqtest:k2", "qiqtest:k3"]);
+        t->equal(r->del("qiqtest:k2", "qiqtest:k3", "qiqtest:k4"), 2);
+        t->equal(r->unlink("qiqtest:k2"), 0);
+    }
+
+    public function test_scan(Test t): void {
+        Redis r = this->need(t);
+        string[] values = [];
+        foreach (range(250) as n) {
+            array_push(values, f"qiqtest:scan:{n}", "x");
+        }
+        r->command("MSET", ...values);
+        r->hset("qiqtest:scan-hash", "f", "v");
+        map[string, bool] seen = {};
+        foreach (r->scan("qiqtest:scan:*", count: 50) as key) {
+            seen[key] = true;
+        }
+        t->equal(len(seen), 250);
+        t->isTrue(map_key_exists("qiqtest:scan:249", seen));
+        t->equal(r->scan("qiqtest:scan*", type: "hash")->toArray(), ["qiqtest:scan-hash"]);
+        t->equal(len(r->scan("qiqtest:nothing:*")->toArray()), 0);
+    }
+
+    public function test_hashes(Test t): void {
+        Redis r = this->need(t);
+        t->isTrue(r->hset("qiqtest:h", "name", "Ada"));
+        t->isFalse(r->hset("qiqtest:h", "name", "Ada Lovelace"));
+        t->equal(r->hsetMap("qiqtest:h", {"born" => "1815", "lang" => "Analytical Engine"}), 2);
+        t->isFalse(r->hsetNx("qiqtest:h", "born", "1900"));
+        t->equal(r->hget("qiqtest:h", "name"), "Ada Lovelace");
+        t->equal(r->hget("qiqtest:h", "missing"), null);
+        t->equal(r->hmget("qiqtest:h", "born", "missing", "name"), ["1815", null, "Ada Lovelace"]);
+        t->equal(r->hgetAll("qiqtest:h"), {"name" => "Ada Lovelace", "born" => "1815", "lang" => "Analytical Engine"});
+        t->equal(len(r->hgetAll("qiqtest:none")), 0);
+        t->equal(r->hlen("qiqtest:h"), 3);
+        t->isTrue(r->hexists("qiqtest:h", "lang"));
+        t->equal(r->hincrBy("qiqtest:h", "born", 1), 1816);
+        t->near(r->hincrByFloat("qiqtest:h", "score", 1.5), 1.5);
+        t->equal(r->hkeys("qiqtest:h"), ["name", "born", "lang", "score"]);
+        t->equal(r->hvals("qiqtest:h")[0], "Ada Lovelace");
+        t->equal(r->hdel("qiqtest:h", "lang", "score", "missing"), 2);
+    }
+
+    public function test_lists(Test t): void {
+        Redis r = this->need(t);
+        t->equal(r->rpush("qiqtest:l", "b", "c"), 2);
+        t->equal(r->lpush("qiqtest:l", "a"), 3);
+        t->equal(r->lrange("qiqtest:l", 0, -1), ["a", "b", "c"]);
+        t->equal(r->llen("qiqtest:l"), 3);
+        t->equal(r->lindex("qiqtest:l", 1), "b");
+        t->equal(r->lindex("qiqtest:l", 10), null);
+        r->lset("qiqtest:l", 1, "B");
+        r->rpush("qiqtest:l", "a", "a");
+        t->equal(r->lrem("qiqtest:l", 0, "a"), 3);
+        t->equal(r->lrange("qiqtest:l", 0, -1), ["B", "c"]);
+        r->ltrim("qiqtest:l", 0, 0);
+        t->equal(r->lpop("qiqtest:l"), "B");
+        t->equal(r->rpop("qiqtest:l"), null);
+        t->equal(len(r->lrange("qiqtest:l", 0, -1)), 0);
+    }
+
+    public function test_sets(Test t): void {
+        Redis r = this->need(t);
+        t->equal(r->sadd("qiqtest:s1", "a", "b", "c", "a"), 3);
+        r->sadd("qiqtest:s2", "b", "c", "d");
+        t->isTrue(r->sismember("qiqtest:s1", "a"));
+        t->isFalse(r->sismember("qiqtest:s1", "z"));
+        t->equal(r->scard("qiqtest:s1"), 3);
+        string[] both = r->sinter("qiqtest:s1", "qiqtest:s2");
+        both = sort(both);
+        t->equal(both, ["b", "c"]);
+        t->equal(len(r->sunion("qiqtest:s1", "qiqtest:s2")), 4);
+        t->equal(r->sdiff("qiqtest:s1", "qiqtest:s2"), ["a"]);
+        t->equal(r->srem("qiqtest:s1", "a", "z"), 1);
+        string[] members = r->smembers("qiqtest:s1");
+        members = sort(members);
+        t->equal(members, ["b", "c"]);
+        string popped = r->spop("qiqtest:s1");
+        t->isTrue(popped == "b" || popped == "c");
+        t->equal(r->spop("qiqtest:empty"), null);
+    }
+
+    public function test_sorted_sets(Test t): void {
+        Redis r = this->need(t);
+        t->isTrue(r->zadd("qiqtest:z", 1.5, "one"));
+        t->isFalse(r->zadd("qiqtest:z", 1.0, "one"));
+        t->equal(r->zaddMap("qiqtest:z", {"two" => 2.0, "three" => 3.0, "big" => 1.0 / 0.0}), 3);
+        t->equal(r->zscore("qiqtest:z", "one"), 1.0);
+        t->equal(r->zscore("qiqtest:z", "missing"), null);
+        t->equal(r->zscore("qiqtest:z", "big"), 1.0 / 0.0);
+        t->near(r->zincrBy("qiqtest:z", 0.25, "two"), 2.25);
+        t->equal(r->zcard("qiqtest:z"), 4);
+        t->equal(r->zcount("qiqtest:z", "2", "+inf"), 3);
+        t->equal(r->zcount("qiqtest:z", "(1", "3"), 2);
+        t->equal(r->zrank("qiqtest:z", "two"), 1);
+        t->equal(r->zrevrank("qiqtest:z", "two"), 2);
+        t->equal(r->zrank("qiqtest:z", "missing"), null);
+        t->equal(r->zrange("qiqtest:z", 0, 1), ["one", "two"]);
+        t->equal(r->zrevrange("qiqtest:z", 0, 0), ["big"]);
+        t->equal(r->zrangeWithScores("qiqtest:z", 0, 2), {"one" => 1.0, "two" => 2.25, "three" => 3.0});
+        t->equal(map_keys(r->zrevrangeWithScores("qiqtest:z", 0, 1)), ["big", "three"]);
+        t->equal(r->zrangeByScore("qiqtest:z", "2", "+inf"), ["two", "three", "big"]);
+        t->equal(r->zrangeByScore("qiqtest:z", "-inf", "+inf", offset: 1, count: 2), ["two", "three"]);
+        t->equal(r->zrem("qiqtest:z", "big", "missing"), 1);
+        r->zadd("qiqtest:precise", 0.1 + 0.2, "x");
+        t->equal(r->zscore("qiqtest:precise", "x"), 0.1 + 0.2);
+    }
+
+    public function test_server_errors(Test t): void {
+        Redis r = this->need(t);
+        r->rpush("qiqtest:list", "a");
+        try {
+            r->get("qiqtest:list");
+            t->fail("expected RedisException");
+        } catch (RedisException e) {
+            t->equal(e->kind(), "WRONGTYPE");
+        }
+        try {
+            r->command("NOSUCHCOMMAND", "x");
+            t->fail("expected RedisException");
+        } catch (RedisException e) {
+            t->equal(e->kind(), "ERR");
+        }
+        // The connection is still in step after an error.
+        t->equal(r->ping(), "PONG");
+        t->equal(r->ping("hi"), "hi");
+        t->equal(r->echo("é"), "é");
+    }
+
+    public function test_generic_command(Test t): void {
+        Redis r = this->need(t);
+        t->equal(r->command("SET", "qiqtest:g", "v")->type(), ReplyType::Status);
+        t->equal(r->command("STRLEN", "qiqtest:g")->type(), ReplyType::Integer);
+        Reply reply = r->command("OBJECT", "ENCODING", "qiqtest:g");
+        t->equal(reply->type(), ReplyType::Bulk);
+        t->isTrue(reply->asString() != "");
+        t->equal(r->command("GET", "qiqtest:none")->type(), ReplyType::Nil);
+        Reply config = r->command("CONFIG", "GET", "maxmemory");
+        t->isTrue(map_key_exists("maxmemory", config->asMap()));
+        t->isTrue(r->dbSize() > 0);
+        t->isTrue(str_contains(r->info("server"), "redis_version"));
+    }
+
+    public function test_pipeline(Test t): void {
+        Redis r = this->need(t);
+        Pipeline pipe = r->pipeline();
+        Reply set = pipe->command("SET", "qiqtest:p", "1");
+        Reply incr = pipe->command("INCR", "qiqtest:p");
+        Reply wrong = pipe->command("LPUSH", "qiqtest:p", "x");
+        Reply get = pipe->command("GET", "qiqtest:p");
+        t->equal(pipe->size(), 4);
+        t->throws(fn() => incr->asInt(), "RedisException");
+        Reply[] replies = pipe->exec();
+        t->equal(len(replies), 4);
+        t->isTrue(set->asBool());
+        t->equal(incr->asInt(), 2);
+        t->isTrue(wrong->isError());
+        t->isTrue(str_starts_with(wrong->error(), "WRONGTYPE"));
+        t->equal(get->asString(), "2");
+        t->equal(replies[3]->asString(), "2");
+        t->throws(fn() => pipe->exec(), "RedisException");
+        t->equal(len(r->pipeline()->exec()), 0);
+    }
+
+    public function test_large_pipeline_and_values(Test t): void {
+        Redis r = this->need(t);
+        Pipeline pipe = r->pipeline();
+        foreach (range(2000) as n) {
+            pipe->command("RPUSH", "qiqtest:big-list", to_string(n));
+        }
+        Reply[] replies = pipe->exec();
+        t->equal(replies[1999]->asInt(), 2000);
+        string big = str_repeat("ab€", 100000);
+        r->set("qiqtest:big", big);
+        t->equal(r->get("qiqtest:big"), big);
+        t->equal(r->strlen("qiqtest:big"), 500000);
+    }
+
+    public function test_transaction(Test t): void {
+        Redis r = this->need(t);
+        Pipeline tx = r->multi();
+        Reply first = tx->command("INCR", "qiqtest:tx");
+        Reply second = tx->command("INCRBY", "qiqtest:tx", "5");
+        Reply[] replies = tx->exec();
+        t->equal(len(replies), 2);
+        t->equal(first->asInt(), 1);
+        t->equal(second->asInt(), 6);
+
+        // An error while running doesn't stop the rest.
+        Pipeline mixed = r->multi();
+        Reply bad = mixed->command("LPUSH", "qiqtest:tx", "x");
+        Reply good = mixed->command("INCR", "qiqtest:tx");
+        mixed->exec();
+        t->isTrue(bad->isError());
+        t->equal(good->asInt(), 7);
+
+        // A command Redis refuses to queue discards the whole transaction.
+        Pipeline refused = r->multi();
+        refused->command("INCR", "qiqtest:tx");
+        refused->command("NOSUCHCOMMAND");
+        try {
+            refused->exec();
+            t->fail("expected RedisException");
+        } catch (RedisException e) {
+            t->isTrue(str_contains(e->getMessage(), "command 2 (NOSUCHCOMMAND)"), e->getMessage());
+        }
+        t->equal(r->get("qiqtest:tx"), "7");
+    }
+
+    public function test_watch(Test t): void {
+        Redis r = this->need(t);
+        r->set("qiqtest:balance", "100");
+        Connection c = r->connection();
+        try {
+            c->watch("qiqtest:balance");
+            int balance = to_int(c->get("qiqtest:balance"));
+            // Another client changes it meanwhile.
+            r->set("qiqtest:balance", "50");
+            Pipeline tx = c->multi();
+            Reply set = tx->command("SET", "qiqtest:balance", to_string(balance + 10));
+            t->equal(tx->exec(), null);
+            t->throws(fn() => set->asString(), "RedisException");
+            t->equal(r->get("qiqtest:balance"), "50");
+
+            // Without interference it runs.
+            c->watch("qiqtest:balance");
+            balance = to_int(c->get("qiqtest:balance"));
+            Pipeline again = c->multi();
+            again->command("SET", "qiqtest:balance", to_string(balance + 10));
+            t->isTrue(again->exec() != null);
+            t->equal(r->get("qiqtest:balance"), "60");
+        } finally {
+            c->close();
+        }
+        c->close();
+        t->throws(fn() => c->get("qiqtest:balance"), "RedisException");
+    }
+
+    public function test_pool_shared_by_tasks(Test t): void {
+        Redis r = this->need(t);
+        Task<int>[] tasks = [];
+        foreach (range(20) as n) {
+            array_push(tasks, spawn(function(): int {
+                int last = 0;
+                foreach (range(25) as i) {
+                    last = r->incr("qiqtest:counter");
+                    r->rpush("qiqtest:order", to_string(last));
+                }
+                return last;
+            }));
+        }
+        foreach (tasks as task) {
+            task->await();
+        }
+        t->equal(r->get("qiqtest:counter"), "500");
+        t->equal(r->llen("qiqtest:order"), 500);
+        (int open, int idle) = r->poolStats();
+        t->isTrue(open <= 4, f"{open} connections open");
+        t->equal(idle, open);
+    }
+
+    public function test_pool_waits_for_a_connection(Test t): void {
+        Redis small = Redis::connect(server_url(), poolSize: 1, timeout: 5);
+        if (this->redis == null) {
+            t->skip("no server");
+        }
+        try {
+            Connection held = small->connection();
+            Task<string> waiting = spawn(fn() => small->ping());
+            usleep(20000);
+            t->isFalse(waiting->isDone());
+            held->close();
+            t->equal(waiting->await(), "PONG");
+            (int open, int idle) = small->poolStats();
+            t->equal(open, 1);
+        } finally {
+            small->close();
+        }
+        t->throws(fn() => small->ping(), "RedisException");
+    }
+
+    public function test_blocking_pop(Test t): void {
+        Redis r = this->need(t);
+        t->equal(r->blpop(0.1, "qiqtest:queue"), null);
+        Job producer = launch(function(): void {
+            usleep(50000);
+            r->rpush("qiqtest:queue2", "job-1");
+        });
+        t->equal(r->blpop(5.0, "qiqtest:queue", "qiqtest:queue2"), ["qiqtest:queue2", "job-1"]);
+        producer->join();
+        r->rpush("qiqtest:queue", "a", "b");
+        t->equal(r->brpop(1.0, "qiqtest:queue"), ["qiqtest:queue", "b"]);
+        // The pool stayed free while it waited.
+        (int open, int idle) = r->poolStats();
+        t->equal(idle, open);
+    }
+
+    public function test_pubsub(Test t): void {
+        Redis r = this->need(t);
+        Subscription sub = r->subscribe("qiqtest:news", "qiqtest:sport");
+        t->equal(len(sub->channels()), 2);
+        Job publisher = launch(function(): void {
+            r->publish("qiqtest:news", "hello");
+            r->publish("qiqtest:other", "ignored");
+            r->publish("qiqtest:sport", "goal");
+            r->publish("qiqtest:news", "stop");
+        });
+        string[] got = [];
+        foreach (sub as message) {
+            array_push(got, message->channel + "=" + message->payload());
+            if (message->payload() == "stop") {
+                sub->unsubscribe();
+            }
+        }
+        publisher->join();
+        t->equal(got, ["qiqtest:news=hello", "qiqtest:sport=goal", "qiqtest:news=stop"]);
+        t->equal(sub->receive(), null);
+        sub->close();
+    }
+
+    public function test_pattern_subscription(Test t): void {
+        Redis r = this->need(t);
+        Subscription sub = r->psubscribe("qiqtest:events.*");
+        t->equal(r->publish("qiqtest:events.login", "ada"), 1);
+        Message message = sub->receive();
+        t->equal(message->channel, "qiqtest:events.login");
+        t->equal(message->pattern, "qiqtest:events.*");
+        t->equal(message->payload(), "ada");
+        sub->subscribe("qiqtest:direct");
+        r->publish("qiqtest:direct", "x");
+        t->equal(sub->receive()->channel, "qiqtest:direct");
+        sub->punsubscribe();
+        sub->unsubscribe("qiqtest:direct");
+        t->equal(sub->receive(), null);
+        sub->close();
+    }
+
+    public function test_scripts(Test t): void {
+        Redis r = this->need(t);
+        string script = "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('INCRBY', KEYS[1], ARGV[2])";
+        t->equal(r->eval(script, ["qiqtest:lua"], ["10", "5"])->asInt(), 15);
+        string sha = r->scriptLoad(script);
+        t->equal(len(sha), 40);
+        t->equal(r->evalSha(sha, ["qiqtest:lua"], ["1", "1"])->asInt(), 2);
+        t->equal(r->eval("return {1, 'two', false}")->asStrings(), ["1", "two", null]);
+        try {
+            r->evalSha("0000000000000000000000000000000000000000");
+            t->fail("expected RedisException");
+        } catch (RedisException e) {
+            t->equal(e->kind(), "NOSCRIPT");
+        }
+    }
+
+    public function test_database_selection(Test t): void {
+        Redis r = this->need(t);
+        Redis other = Redis::connect(server_url() + "/1");
+        try {
+            other->set("qiqtest:db", "one");
+            t->equal(r->get("qiqtest:db"), null);
+            t->equal(other->get("qiqtest:db"), "one");
+            other->del("qiqtest:db");
+        } finally {
+            other->close();
+        }
+    }
+
+    public function test_connect_errors(Test t): void {
+        this->need(t);
+        t->throws(fn() => Redis::connect("redis://localhost:1", timeout: 2), "NetworkException");
+        // The test server has no password, so AUTH is an error.
+        try {
+            Redis::connect(str_replace("redis://", "redis://:wrong@", server_url()));
+            t->fail("expected RedisException");
+        } catch (RedisException e) {
+            t->isTrue(e->kind() == "ERR" || e->kind() == "WRONGPASS", e->getMessage());
+        }
+    }
+}

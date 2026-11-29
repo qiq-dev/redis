@@ -1,0 +1,1817 @@
+// A Redis client: a pool of connections that tasks share, typed methods for
+// the common commands, pipelines, transactions, and pub/sub.
+//
+//   import Redis from "github.com/qiq-dev/redis";
+//
+//   Redis redis = Redis::connect("redis://localhost:6379");
+//   redis->set("greeting", "hello", ex: 60);
+//   print(redis->get("greeting"));          // hello
+//   print(redis->incr("visits"));           // 1, 2, 3, ...
+//
+// Every command that has no method of its own can be sent with command(),
+// which returns the raw Reply:
+//
+//   Reply reply = redis->command("OBJECT", "ENCODING", "greeting");
+//   print(reply->asString());                 // embstr
+//
+// Server errors throw RedisException; a dropped or refused connection
+// throws NetworkException. Missing values are null: get() of a key that
+// doesn't exist returns null, as does a nullable ?int or ?double method.
+//
+// Strings are UTF-8 text and can't hold a 0 byte, so binary values are read
+// and written as byte[], with getBytes(), setBytes(), and commandBytes().
+
+import Socket, Url from "std/net";
+import Channel from "std/async";
+
+// An error reply from Redis, such as "WRONGTYPE Operation against a key
+// holding the wrong kind of value", or a misuse of the client itself.
+class RedisException extends RuntimeException {
+    private string errorKind;
+
+    function __construct(string message, string kind = "") {
+        parent::__construct(message);
+        this->errorKind = kind;
+    }
+
+    // The first word of Redis's error, such as ERR, WRONGTYPE, NOAUTH, or
+    // NOSCRIPT; "" for errors the client raises itself.
+    function kind(): string {
+        return this->errorKind;
+    }
+
+    // From the text of an error reply: "WRONGTYPE Operation against ...".
+    static function __fromReply(string text): RedisException {
+        int space = strpos(text, " ");
+        string word = space < 0 ? text : substr(text, 0, space);
+        if (word != "" && word == strtoupper(word)) {
+            return new RedisException(text, word);
+        }
+        return new RedisException(text, "");
+    }
+}
+
+// What a Reply holds, as the Redis protocol (RESP2) types its replies.
+enum ReplyType {
+    // A short status, such as OK or PONG.
+    case Status;
+    // An error. A reply to a single command never is one (it throws
+    // RedisException instead), but a pipeline's or transaction's can be.
+    case Error;
+    case Integer;
+    // A string of bytes: text, or binary data.
+    case Bulk;
+    case Array;
+    // No value: a key that doesn't exist, or a timeout.
+    case Nil;
+}
+
+// One reply from Redis. Read it with the method for the type you expect:
+// asString(), asInt(), asDouble(), asBool(), asBytes(), asArray(),
+// asStrings(), or asMap().
+// Each throws RedisException when the reply can't be read that way, such
+// as int() of an array, or of text that isn't a number.
+final class Reply {
+    private ReplyType kind;
+    // A status's or an error's text; a bulk string's text once decoded.
+    private string text;
+    // A bulk string's bytes.
+    private byte[] data;
+    private int number;
+    private Reply[] items;
+    // A pipeline's reply before the pipeline has run.
+    private bool pending = false;
+    private string pendingReason = "";
+
+    function __construct(ReplyType kind, string text = null, byte[] data = null, int number = 0, Reply[] items = null) {
+        this->kind = kind;
+        this->text = text;
+        this->data = data;
+        this->number = number;
+        this->items = items;
+    }
+
+    // A reply that a pipeline fills in when it runs.
+    static function __pending(): Reply {
+        Reply reply = new Reply(ReplyType::Nil);
+        reply->pending = true;
+        reply->pendingReason = "redis: this reply belongs to a pipeline that hasn't run yet: call exec() first";
+        return reply;
+    }
+
+    function __fill(Reply from): void {
+        this->kind = from->kind;
+        this->text = from->text;
+        this->data = from->data;
+        this->number = from->number;
+        this->items = from->items;
+        this->pending = false;
+    }
+
+    // For the replies of a transaction that was aborted.
+    function __abandon(string reason): void {
+        this->pendingReason = reason;
+    }
+
+    private function ready(): void {
+        if (this->pending) {
+            throw new RedisException(this->pendingReason);
+        }
+    }
+
+    function type(): ReplyType {
+        this->ready();
+        return this->kind;
+    }
+
+    // Whether the reply is nil: no value.
+    function isNull(): bool {
+        this->ready();
+        return this->kind == ReplyType::Nil;
+    }
+
+    function isError(): bool {
+        this->ready();
+        return this->kind == ReplyType::Error;
+    }
+
+    // An error reply's text, or null for any other reply.
+    function error(): string {
+        this->ready();
+        return this->kind == ReplyType::Error ? this->text : null;
+    }
+
+    // An error reply as an exception, to throw.
+    function __exception(): RedisException {
+        return RedisException::__fromReply(this->text);
+    }
+
+    private function wrong(string wanted, string hint = ""): RedisException {
+        if (this->kind == ReplyType::Error) {
+            return this->__exception();
+        }
+        string[] names = ["a status", "an error", "an integer", "a string", "an array", "nil"];
+        string have = names[this->index()];
+        return new RedisException(f"redis: the reply is {have}, not {wanted}{hint}");
+    }
+
+    private function index(): int {
+        switch (this->kind) {
+            case ReplyType::Status:
+                return 0;
+            case ReplyType::Error:
+                return 1;
+            case ReplyType::Integer:
+                return 2;
+            case ReplyType::Bulk:
+                return 3;
+            case ReplyType::Array:
+                return 4;
+            case ReplyType::Nil:
+                return 5;
+        }
+    }
+
+    private function bulkText(): string {
+        if (this->text == null) {
+            try {
+                this->text = bytes_to_string(this->data);
+            } catch (InvalidUtf8Exception e) {
+                throw new RedisException(f"redis: the reply ({len(this->data)} bytes) isn't UTF-8 text, or holds a 0 byte: read it with asBytes()");
+            }
+        }
+        return this->text;
+    }
+
+    // The reply as text: a string, a status, or an integer's digits; null
+    // for nil.
+    function asString(): string {
+        this->ready();
+        switch (this->kind) {
+            case ReplyType::Bulk:
+                return this->bulkText();
+            case ReplyType::Status:
+                return this->text;
+            case ReplyType::Integer:
+                return to_string(this->number);
+            case ReplyType::Nil:
+                return null;
+            case ReplyType::Error, ReplyType::Array:
+                throw this->wrong("text", "; read it with asArray() or asStrings()");
+        }
+    }
+
+    // The reply's bytes, for binary values; null for nil.
+    function asBytes(): byte[] {
+        this->ready();
+        switch (this->kind) {
+            case ReplyType::Bulk:
+                return this->data;
+            case ReplyType::Status:
+                return string_to_bytes(this->text);
+            case ReplyType::Integer:
+                return string_to_bytes(to_string(this->number));
+            case ReplyType::Nil:
+                return null;
+            case ReplyType::Error, ReplyType::Array:
+                throw this->wrong("bytes");
+        }
+    }
+
+    // An integer reply, or a string holding one ("42").
+    function asInt(): int {
+        this->ready();
+        if (this->kind == ReplyType::Integer) {
+            return this->number;
+        }
+        if (this->kind == ReplyType::Bulk || this->kind == ReplyType::Status) {
+            string text = this->asString();
+            try {
+                return to_int(text);
+            } catch (InvalidArgumentException e) {
+                throw new RedisException(f"redis: the reply \"{text}\" isn't an integer");
+            }
+        }
+        throw this->wrong("an integer", this->kind == ReplyType::Nil ? "; read it with asIntOrNull()" : "");
+    }
+
+    // An integer, or null for nil.
+    function asIntOrNull(): ?int {
+        if (this->isNull()) {
+            return null;
+        }
+        return this->asInt();
+    }
+
+    // A number: a string holding one ("3.5", "inf"), or an integer.
+    function asDouble(): double {
+        this->ready();
+        if (this->kind == ReplyType::Integer) {
+            return to_double(this->number);
+        }
+        if (this->kind == ReplyType::Bulk || this->kind == ReplyType::Status) {
+            string text = this->asString();
+            try {
+                return to_double(text);
+            } catch (InvalidArgumentException e) {
+                throw new RedisException(f"redis: the reply \"{text}\" isn't a number");
+            }
+        }
+        throw this->wrong("a number", this->kind == ReplyType::Nil ? "; read it with asDoubleOrNull()" : "");
+    }
+
+    // A number, or null for nil.
+    function asDoubleOrNull(): ?double {
+        if (this->isNull()) {
+            return null;
+        }
+        return this->asDouble();
+    }
+
+    // An integer as a bool (1 is true, 0 false), OK as true, nil as false.
+    function asBool(): bool {
+        this->ready();
+        switch (this->kind) {
+            case ReplyType::Integer:
+                return this->number != 0;
+            case ReplyType::Status:
+                return this->text == "OK";
+            case ReplyType::Bulk:
+                return this->asInt() != 0;
+            case ReplyType::Nil:
+                return false;
+            case ReplyType::Error, ReplyType::Array:
+                throw this->wrong("a bool");
+        }
+    }
+
+    // An array's elements; null for nil.
+    function asArray(): Reply[] {
+        this->ready();
+        if (this->kind == ReplyType::Array) {
+            return this->items;
+        }
+        if (this->kind == ReplyType::Nil) {
+            return null;
+        }
+        throw this->wrong("an array");
+    }
+
+    // An array of strings, with null for its nil elements; null for nil.
+    function asStrings(): string[] {
+        Reply[] items = this->asArray();
+        if (items == null) {
+            return null;
+        }
+        string[] texts = new string[len(items)];
+        foreach (items as index => item) {
+            texts[index] = item->asString();
+        }
+        return texts;
+    }
+
+    // An array of names and values (as HGETALL and CONFIG GET reply) as a
+    // map, in the order Redis gives them; null for nil.
+    function asMap(): map[string, string] {
+        Reply[] items = this->asArray();
+        if (items == null) {
+            return null;
+        }
+        if (len(items) % 2 != 0) {
+            throw new RedisException(f"redis: the reply has {len(items)} elements, not names and values in pairs");
+        }
+        map[string, string] entries = {};
+        int index = 0;
+        while (index < len(items)) {
+            entries[items[index]->asString()] = items[index + 1]->asString();
+            index += 2;
+        }
+        return entries;
+    }
+
+    // The reply as redis-cli shows it, for printing and debugging:
+    // OK, (integer) 1, "text", (nil), (error) ..., [a, b].
+    function __toString(): string {
+        if (this->pending) {
+            return "(pending)";
+        }
+        switch (this->kind) {
+            case ReplyType::Status:
+                return this->text;
+            case ReplyType::Error:
+                return "(error) " + this->text;
+            case ReplyType::Integer:
+                return "(integer) " + to_string(this->number);
+            case ReplyType::Bulk:
+                try {
+                    return "\"" + this->bulkText() + "\"";
+                } catch (RedisException e) {
+                    return f"({len(this->data)} bytes)";
+                }
+            case ReplyType::Nil:
+                return "(nil)";
+            case ReplyType::Array:
+                string[] parts = [];
+                foreach (this->items as item) {
+                    array_push(parts, item->__toString());
+                }
+                return "[" + implode(", ", parts) + "]";
+        }
+    }
+}
+
+// A message published to a channel that a Subscription listens to.
+final class Message {
+    // `pattern` is the pattern that matched, for a psubscribe; otherwise null.
+    function __construct(public readonly string channel, public readonly string pattern, private Reply body) {}
+
+    // The message's text.
+    function payload(): string {
+        return this->body->asString();
+    }
+
+    // The message's bytes, for binary messages.
+    function payloadBytes(): byte[] {
+        return this->body->asBytes();
+    }
+
+    function __toString(): string {
+        return this->channel + ": " + this->body->__toString();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The protocol
+
+// A number as Redis reads one, exactly: the shortest of %.15g and %.17g that
+// gives back the same double, and +inf or -inf.
+private function format_double(double value): string {
+    if (value == 1.0 / 0.0) {
+        return "+inf";
+    }
+    if (value == -1.0 / 0.0) {
+        return "-inf";
+    }
+    string short = sprintf("%.15g", value);
+    if (to_double(short) == value) {
+        return short;
+    }
+    return sprintf("%.17g", value);
+}
+
+// `first` followed by `rest`, in a new array.
+private function concat(string[] first, string[] rest): string[] {
+    string[] all = [];
+    foreach (first as item) {
+        array_push(all, item);
+    }
+    foreach (rest as item) {
+        array_push(all, item);
+    }
+    return all;
+}
+
+// Commands encoded for the wire (RESP2: an array of bulk strings each), to
+// send in a single write. It stays text until a command with byte[]
+// arguments is added, and then becomes bytes.
+private final class Buffer {
+    private string[] parts = [];
+    private byte[] binary = null;
+    private int commands = 0;
+
+    function add(string[] args): void {
+        string[] pieces = ["*", to_string(len(args)), "\r\n"];
+        foreach (args as arg) {
+            if (arg == null) {
+                throw new InvalidArgumentException("redis: a command's arguments can't be null");
+            }
+            array_push(pieces, "$", to_string(len(string_to_bytes(arg))), "\r\n", arg, "\r\n");
+        }
+        string encoded = implode("", pieces);
+        if (this->binary != null) {
+            this->append(string_to_bytes(encoded));
+        } else {
+            array_push(this->parts, encoded);
+        }
+        this->commands++;
+    }
+
+    function addBytes(byte[][] args): void {
+        if (this->binary == null) {
+            this->binary = string_to_bytes(implode("", this->parts));
+            this->parts = [];
+        }
+        this->append(string_to_bytes("*" + to_string(len(args)) + "\r\n"));
+        foreach (args as arg) {
+            if (arg == null) {
+                throw new InvalidArgumentException("redis: a command's arguments can't be null");
+            }
+            this->append(string_to_bytes("$" + to_string(len(arg)) + "\r\n"));
+            this->append(arg);
+            this->append(string_to_bytes("\r\n"));
+        }
+        this->commands++;
+    }
+
+    private function append(byte[] more): void {
+        array_splice(this->binary, len(this->binary), 0, more);
+    }
+
+    // How many commands it holds.
+    function count(): int {
+        return this->commands;
+    }
+
+    function writeTo(Socket socket): void {
+        if (this->binary != null) {
+            socket->writeBytes(this->binary);
+        } else {
+            socket->write(implode("", this->parts));
+        }
+    }
+
+    // The encoded commands, for tests.
+    function text(): string {
+        if (this->binary != null) {
+            return bytes_to_string(this->binary);
+        }
+        return implode("", this->parts);
+    }
+}
+
+// Where and how to connect, from the URL given to Redis::connect.
+private final class Options {
+    public string host = "localhost";
+    public int port = 6379;
+    public bool tls = false;
+    public string user = null;
+    public string password = null;
+    public int db = 0;
+    public int timeout = 30;
+    public int poolSize = 10;
+}
+
+// redis://[[user]:password@]host[:port][/db], or rediss:// for TLS.
+private function parse_options(string url, int poolSize, int timeout): Options {
+    Url parsed = Url::parse(url);
+    Options options = new Options();
+    string scheme = parsed->scheme();
+    if (scheme == "rediss") {
+        options->tls = true;
+    } else if (scheme != "redis") {
+        throw new InvalidArgumentException(f"redis: \"{url}\" isn't a redis:// or rediss:// URL");
+    }
+    if (parsed->host() != null && parsed->host() != "") {
+        options->host = parsed->host();
+    }
+    if (parsed->port() != 0) {
+        options->port = parsed->port();
+    }
+    if (parsed->password() != null) {
+        options->password = parsed->password();
+        if (parsed->user() != null && parsed->user() != "") {
+            options->user = parsed->user();
+        }
+    }
+    string path = trim(parsed->path(), "/");
+    if (path != "") {
+        try {
+            options->db = to_int(path);
+        } catch (InvalidArgumentException e) {
+            throw new InvalidArgumentException(f"redis: the database in \"{url}\" isn't a number: \"{path}\"");
+        }
+    }
+    if (poolSize < 1) {
+        throw new InvalidArgumentException("redis: poolSize must be at least 1");
+    }
+    if (timeout < 1) {
+        throw new InvalidArgumentException("redis: timeout must be at least 1 second");
+    }
+    options->poolSize = poolSize;
+    options->timeout = timeout;
+    return options;
+}
+
+// One connection to the server, ready for commands (authenticated, with
+// its database selected).
+private final class Wire {
+    private Socket socket;
+
+    private function __construct(Socket socket) {
+        this->socket = socket;
+    }
+
+    // Connects; each read and write waits at most `timeout` seconds.
+    static function open(Options options, int timeout): Wire {
+        Wire wire = new Wire(Socket::connect(options->host, options->port, options->tls, timeout));
+        try {
+            if (options->password != null) {
+                if (options->user != null) {
+                    wire->expectOk(["AUTH", options->user, options->password]);
+                } else {
+                    wire->expectOk(["AUTH", options->password]);
+                }
+            }
+            if (options->db != 0) {
+                wire->expectOk(["SELECT", to_string(options->db)]);
+            }
+        } catch (Exception e) {
+            wire->close();
+            throw e;
+        }
+        return wire;
+    }
+
+    private function expectOk(string[] args): void {
+        Buffer buffer = new Buffer();
+        buffer->add(args);
+        Reply reply = this->exchange(buffer)[0];
+        if (reply->isError()) {
+            throw reply->__exception();
+        }
+    }
+
+    function send(Buffer buffer): void {
+        buffer->writeTo(this->socket);
+    }
+
+    // Sends the buffer's commands and reads a reply for each.
+    function exchange(Buffer buffer): Reply[] {
+        buffer->writeTo(this->socket);
+        Reply[] replies = new Reply[buffer->count()];
+        foreach (range(buffer->count()) as index) {
+            replies[index] = this->read();
+        }
+        return replies;
+    }
+
+    // The next reply.
+    function read(): Reply {
+        string line = this->socket->readLine();
+        if (line == null) {
+            throw new NetworkException("redis: the server closed the connection");
+        }
+        string head = substr(line, 0, 1);
+        string rest = substr(line, 1);
+        if (head == "$") {
+            int length = this->length(rest, line);
+            if (length < 0) {
+                return new Reply(ReplyType::Nil);
+            }
+            byte[] data = [];
+            if (length > 0) {
+                data = this->socket->readExactly(length);
+            }
+            this->socket->readExactly(2);
+            return new Reply(ReplyType::Bulk, data: data);
+        }
+        if (head == "+") {
+            return new Reply(ReplyType::Status, rest);
+        }
+        if (head == ":") {
+            return new Reply(ReplyType::Integer, number: this->length(rest, line));
+        }
+        if (head == "*") {
+            int count = this->length(rest, line);
+            if (count < 0) {
+                return new Reply(ReplyType::Nil);
+            }
+            Reply[] items = new Reply[count];
+            foreach (range(count) as index) {
+                items[index] = this->read();
+            }
+            return new Reply(ReplyType::Array, items: items);
+        }
+        if (head == "-") {
+            return new Reply(ReplyType::Error, rest);
+        }
+        throw new NetworkException(f"redis: unexpected reply from the server: \"{line}\"");
+    }
+
+    private function length(string digits, string line): int {
+        try {
+            return to_int(digits);
+        } catch (InvalidArgumentException e) {
+            throw new NetworkException(f"redis: unexpected reply from the server: \"{line}\"");
+        }
+    }
+
+    function close(): void {
+        this->socket->close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+// The keys of a scan(), for foreach. It runs SCAN as it goes, a batch at a
+// time.
+final class KeyScan implements Iterator<string> {
+    private function(string[]): Reply run;
+    private string pattern;
+    private int count;
+    private string type;
+    private string cursor = "0";
+    private bool started = false;
+    private string[] batch = [];
+    private int index = 0;
+
+    function __construct(function(string[]): Reply run, string pattern, int count, string type) {
+        this->run = run;
+        this->pattern = pattern;
+        this->count = count;
+        this->type = type;
+    }
+
+    function hasNext(): bool {
+        while (this->index >= len(this->batch)) {
+            if (this->started && this->cursor == "0") {
+                return false;
+            }
+            this->started = true;
+            string[] args = ["SCAN", this->cursor, "MATCH", this->pattern];
+            if (this->count > 0) {
+                array_push(args, "COUNT", to_string(this->count));
+            }
+            if (this->type != null) {
+                array_push(args, "TYPE", this->type);
+            }
+            function(string[]): Reply run = this->run;
+            Reply[] reply = run(args)->asArray();
+            this->cursor = reply[0]->asString();
+            this->batch = reply[1]->asStrings();
+            this->index = 0;
+        }
+        return true;
+    }
+
+    function next(): string {
+        if (!this->hasNext()) {
+            throw new OutOfRangeException("redis: the scan has no more keys");
+        }
+        string key = this->batch[this->index];
+        this->index++;
+        return key;
+    }
+
+    // Every remaining key, in an array.
+    function toArray(): string[] {
+        string[] keys = [];
+        while (this->hasNext()) {
+            array_push(keys, this->next());
+        }
+        return keys;
+    }
+}
+
+// The commands that Redis (a pool) and Connection (one connection) share.
+abstract class Commands {
+    // Sends the commands and returns their replies, errors included.
+    abstract protected function exchange(Buffer buffer): Reply[];
+
+    // Sends any command, and returns its reply. Throws RedisException when
+    // Redis replies with an error.
+    //
+    //   redis->command("CONFIG", "SET", "maxmemory", "100mb");
+    function command(string ...args): Reply {
+        return this->call(args);
+    }
+
+    // Sends a command whose arguments are bytes, for binary keys or values.
+    function commandBytes(byte[] ...args): Reply {
+        Buffer buffer = new Buffer();
+        buffer->addBytes(args);
+        return self::checked(this->exchange(buffer)[0]);
+    }
+
+    protected function call(string[] args): Reply {
+        Buffer buffer = new Buffer();
+        buffer->add(args);
+        return self::checked(this->exchange(buffer)[0]);
+    }
+
+    private static function checked(Reply reply): Reply {
+        if (reply->isError()) {
+            throw reply->__exception();
+        }
+        return reply;
+    }
+
+    // --- Server
+
+    // PONG, or `message` back.
+    function ping(string message = null): string {
+        if (message == null) {
+            return this->call(["PING"])->asString();
+        }
+        return this->call(["PING", message])->asString();
+    }
+
+    function echo(string message): string {
+        return this->call(["ECHO", message])->asString();
+    }
+
+    // How many keys the database has.
+    function dbSize(): int {
+        return this->call(["DBSIZE"])->asInt();
+    }
+
+    // Deletes every key in the database.
+    function flushDb(): void {
+        this->call(["FLUSHDB"]);
+    }
+
+    // The server's INFO text, or one section of it ("memory").
+    function info(string section = null): string {
+        if (section == null) {
+            return this->call(["INFO"])->asString();
+        }
+        return this->call(["INFO", section])->asString();
+    }
+
+    // --- Strings
+
+    // The value of `key`, or null when it doesn't exist.
+    function get(string key): string {
+        return this->call(["GET", key])->asString();
+    }
+
+    // The value of `key` as bytes, or null when it doesn't exist.
+    function getBytes(string key): byte[] {
+        return this->call(["GET", key])->asBytes();
+    }
+
+    // Sets `key` to `value`. `ex` (seconds) or `px` (milliseconds) make it
+    // expire; `nx` sets it only if it doesn't exist and `xx` only if it
+    // does; `keepTtl` keeps its current expiry. Returns whether it was set:
+    // false only when nx or xx stopped it.
+    function set(string key, string value, int ex = 0, int px = 0, bool nx = false, bool xx = false, bool keepTtl = false): bool {
+        string[] args = ["SET", key, value];
+        foreach (self::setOptions(ex, px, nx, xx, keepTtl) as option) {
+            array_push(args, option);
+        }
+        return !this->call(args)->isNull();
+    }
+
+    // set() for a binary value.
+    function setBytes(string key, byte[] value, int ex = 0, int px = 0, bool nx = false, bool xx = false, bool keepTtl = false): bool {
+        byte[][] args = [string_to_bytes("SET"), string_to_bytes(key), value];
+        foreach (self::setOptions(ex, px, nx, xx, keepTtl) as option) {
+            array_push(args, string_to_bytes(option));
+        }
+        Buffer buffer = new Buffer();
+        buffer->addBytes(args);
+        return !self::checked(this->exchange(buffer)[0])->isNull();
+    }
+
+    private static function setOptions(int ex, int px, bool nx, bool xx, bool keepTtl): string[] {
+        string[] options = [];
+        if (ex > 0) {
+            array_push(options, "EX", to_string(ex));
+        }
+        if (px > 0) {
+            array_push(options, "PX", to_string(px));
+        }
+        if (nx) {
+            array_push(options, "NX");
+        }
+        if (xx) {
+            array_push(options, "XX");
+        }
+        if (keepTtl) {
+            array_push(options, "KEEPTTL");
+        }
+        return options;
+    }
+
+    // The values of `keys`, in order, with null for those that don't exist.
+    function mget(string ...keys): string[] {
+        return this->call(concat(["MGET"], keys))->asStrings();
+    }
+
+    // Sets every key in `values`.
+    function mset(map[string, string] values): void {
+        string[] args = ["MSET"];
+        foreach (values as key => value) {
+            array_push(args, key, value);
+        }
+        this->call(args);
+    }
+
+    // Gets the value of `key` and deletes it; null when it doesn't exist.
+    function getDel(string key): string {
+        return this->call(["GETDEL", key])->asString();
+    }
+
+    // Adds 1 to the integer in `key` (0 when it doesn't exist) and returns it.
+    function incr(string key): int {
+        return this->call(["INCR", key])->asInt();
+    }
+
+    function incrBy(string key, int increment): int {
+        return this->call(["INCRBY", key, to_string(increment)])->asInt();
+    }
+
+    function incrByFloat(string key, double increment): double {
+        return this->call(["INCRBYFLOAT", key, format_double(increment)])->asDouble();
+    }
+
+    function decr(string key): int {
+        return this->call(["DECR", key])->asInt();
+    }
+
+    function decrBy(string key, int decrement): int {
+        return this->call(["DECRBY", key, to_string(decrement)])->asInt();
+    }
+
+    // Appends `value` to `key`'s value, and returns its new length in bytes.
+    function append(string key, string value): int {
+        return this->call(["APPEND", key, value])->asInt();
+    }
+
+    // The length of `key`'s value in bytes.
+    function strlen(string key): int {
+        return this->call(["STRLEN", key])->asInt();
+    }
+
+    // --- Keys
+
+    // Deletes the keys, and returns how many existed.
+    function del(string ...keys): int {
+        return this->call(concat(["DEL"], keys))->asInt();
+    }
+
+    // del(), with the memory freed in the background.
+    function unlink(string ...keys): int {
+        return this->call(concat(["UNLINK"], keys))->asInt();
+    }
+
+    // How many of the keys exist (a key given twice counts twice).
+    function exists(string ...keys): int {
+        return this->call(concat(["EXISTS"], keys))->asInt();
+    }
+
+    // Makes `key` expire in `seconds`; false when it doesn't exist.
+    function expire(string key, int seconds): bool {
+        return this->call(["EXPIRE", key, to_string(seconds)])->asBool();
+    }
+
+    function pexpire(string key, int milliseconds): bool {
+        return this->call(["PEXPIRE", key, to_string(milliseconds)])->asBool();
+    }
+
+    // Makes `key` expire at a Unix timestamp, in seconds.
+    function expireAt(string key, int timestamp): bool {
+        return this->call(["EXPIREAT", key, to_string(timestamp)])->asBool();
+    }
+
+    // Seconds until `key` expires: -1 when it doesn't expire, -2 when it
+    // doesn't exist.
+    function ttl(string key): int {
+        return this->call(["TTL", key])->asInt();
+    }
+
+    function pttl(string key): int {
+        return this->call(["PTTL", key])->asInt();
+    }
+
+    // Removes `key`'s expiry; false when it had none or doesn't exist.
+    function persist(string key): bool {
+        return this->call(["PERSIST", key])->asBool();
+    }
+
+    // "string", "list", "set", "zset", "hash", "stream", or "none".
+    function type(string key): string {
+        return this->call(["TYPE", key])->asString();
+    }
+
+    function rename(string key, string newKey): void {
+        this->call(["RENAME", key, newKey]);
+    }
+
+    // Renames `key` unless `newKey` exists; returns whether it did.
+    function renameNx(string key, string newKey): bool {
+        return this->call(["RENAMENX", key, newKey])->asBool();
+    }
+
+    // Every key matching `pattern`. It blocks the server while it looks
+    // through every key, so prefer scan() on a large database.
+    function keys(string pattern): string[] {
+        return this->call(["KEYS", pattern])->asStrings();
+    }
+
+    // The keys matching `pattern`, a batch at a time, for foreach:
+    //
+    //   foreach (redis->scan("session:*") as key) { ... }
+    //
+    // `count` hints how many keys each batch looks at, and `type` keeps
+    // only keys of that type ("hash"). As with SCAN, a key may come twice,
+    // and one added or removed meanwhile may or may not come.
+    function scan(string pattern = "*", int count = 0, string type = null): KeyScan {
+        return new KeyScan(fn(string[] args) => this->call(args), pattern, count, type);
+    }
+
+    // --- Hashes
+
+    // A field of the hash `key`, or null when it doesn't exist.
+    function hget(string key, string field): string {
+        return this->call(["HGET", key, field])->asString();
+    }
+
+    // Sets a field; returns whether it's new.
+    function hset(string key, string field, string value): bool {
+        return this->call(["HSET", key, field, value])->asInt() == 1;
+    }
+
+    // Sets several fields; returns how many are new.
+    function hsetMap(string key, map[string, string] fields): int {
+        string[] args = ["HSET", key];
+        foreach (fields as field => value) {
+            array_push(args, field, value);
+        }
+        return this->call(args)->asInt();
+    }
+
+    // Sets a field unless it exists; returns whether it did.
+    function hsetNx(string key, string field, string value): bool {
+        return this->call(["HSETNX", key, field, value])->asBool();
+    }
+
+    // The values of `fields`, in order, with null for those that don't exist.
+    function hmget(string key, string ...fields): string[] {
+        return this->call(concat(["HMGET", key], fields))->asStrings();
+    }
+
+    // Every field and value of the hash; {} when it doesn't exist.
+    function hgetAll(string key): map[string, string] {
+        return this->call(["HGETALL", key])->asMap();
+    }
+
+    // Deletes fields; returns how many existed.
+    function hdel(string key, string ...fields): int {
+        return this->call(concat(["HDEL", key], fields))->asInt();
+    }
+
+    function hexists(string key, string field): bool {
+        return this->call(["HEXISTS", key, field])->asBool();
+    }
+
+    function hincrBy(string key, string field, int increment): int {
+        return this->call(["HINCRBY", key, field, to_string(increment)])->asInt();
+    }
+
+    function hincrByFloat(string key, string field, double increment): double {
+        return this->call(["HINCRBYFLOAT", key, field, format_double(increment)])->asDouble();
+    }
+
+    function hkeys(string key): string[] {
+        return this->call(["HKEYS", key])->asStrings();
+    }
+
+    function hvals(string key): string[] {
+        return this->call(["HVALS", key])->asStrings();
+    }
+
+    function hlen(string key): int {
+        return this->call(["HLEN", key])->asInt();
+    }
+
+    // --- Lists
+
+    // Adds values to the front of the list (the last ends up first), and
+    // returns its new length.
+    function lpush(string key, string ...values): int {
+        return this->call(concat(["LPUSH", key], values))->asInt();
+    }
+
+    // Adds values to the end of the list, and returns its new length.
+    function rpush(string key, string ...values): int {
+        return this->call(concat(["RPUSH", key], values))->asInt();
+    }
+
+    // Removes and returns the first element; null when the list is empty.
+    function lpop(string key): string {
+        return this->call(["LPOP", key])->asString();
+    }
+
+    function rpop(string key): string {
+        return this->call(["RPOP", key])->asString();
+    }
+
+    // The elements from `start` to `stop`, inclusive; negative positions
+    // count from the end, so lrange(key, 0, -1) is the whole list.
+    function lrange(string key, int start, int stop): string[] {
+        return this->call(["LRANGE", key, to_string(start), to_string(stop)])->asStrings();
+    }
+
+    function llen(string key): int {
+        return this->call(["LLEN", key])->asInt();
+    }
+
+    // The element at `index`, or null when there's none.
+    function lindex(string key, int index): string {
+        return this->call(["LINDEX", key, to_string(index)])->asString();
+    }
+
+    function lset(string key, int index, string value): void {
+        this->call(["LSET", key, to_string(index), value]);
+    }
+
+    // Removes elements equal to `value`: the first `count` (the last when
+    // it's negative, every one for 0). Returns how many it removed.
+    function lrem(string key, int count, string value): int {
+        return this->call(["LREM", key, to_string(count), value])->asInt();
+    }
+
+    // Keeps only the elements from `start` to `stop`.
+    function ltrim(string key, int start, int stop): void {
+        this->call(["LTRIM", key, to_string(start), to_string(stop)]);
+    }
+
+    // --- Sets
+
+    // Adds members; returns how many are new.
+    function sadd(string key, string ...members): int {
+        return this->call(concat(["SADD", key], members))->asInt();
+    }
+
+    // Removes members; returns how many were there.
+    function srem(string key, string ...members): int {
+        return this->call(concat(["SREM", key], members))->asInt();
+    }
+
+    // Every member, in no particular order.
+    function smembers(string key): string[] {
+        return this->call(["SMEMBERS", key])->asStrings();
+    }
+
+    function sismember(string key, string member): bool {
+        return this->call(["SISMEMBER", key, member])->asBool();
+    }
+
+    function scard(string key): int {
+        return this->call(["SCARD", key])->asInt();
+    }
+
+    // Removes and returns a random member; null when the set is empty.
+    function spop(string key): string {
+        return this->call(["SPOP", key])->asString();
+    }
+
+    function sinter(string ...keys): string[] {
+        return this->call(concat(["SINTER"], keys))->asStrings();
+    }
+
+    function sunion(string ...keys): string[] {
+        return this->call(concat(["SUNION"], keys))->asStrings();
+    }
+
+    // The members of the first set that aren't in the others.
+    function sdiff(string ...keys): string[] {
+        return this->call(concat(["SDIFF"], keys))->asStrings();
+    }
+
+    // --- Sorted sets
+
+    // Adds `member` with `score`, or changes its score; returns whether
+    // it's new.
+    function zadd(string key, double score, string member): bool {
+        return this->call(["ZADD", key, format_double(score), member])->asInt() == 1;
+    }
+
+    // Adds several members with their scores; returns how many are new.
+    function zaddMap(string key, map[string, double] members): int {
+        string[] args = ["ZADD", key];
+        foreach (members as member => score) {
+            array_push(args, format_double(score), member);
+        }
+        return this->call(args)->asInt();
+    }
+
+    // `member`'s score, or null when it isn't in the set.
+    function zscore(string key, string member): ?double {
+        return this->call(["ZSCORE", key, member])->asDoubleOrNull();
+    }
+
+    // Adds `increment` to `member`'s score, and returns the new score.
+    function zincrBy(string key, double increment, string member): double {
+        return this->call(["ZINCRBY", key, format_double(increment), member])->asDouble();
+    }
+
+    function zrem(string key, string ...members): int {
+        return this->call(concat(["ZREM", key], members))->asInt();
+    }
+
+    function zcard(string key): int {
+        return this->call(["ZCARD", key])->asInt();
+    }
+
+    // How many members score between `min` and `max`, inclusive; "-inf"
+    // and "+inf" are the ends, and "(5" excludes 5.
+    function zcount(string key, string min, string max): int {
+        return this->call(["ZCOUNT", key, min, max])->asInt();
+    }
+
+    // `member`'s position from the lowest score (0 first), or null.
+    function zrank(string key, string member): ?int {
+        return this->call(["ZRANK", key, member])->asIntOrNull();
+    }
+
+    // `member`'s position from the highest score, or null.
+    function zrevrank(string key, string member): ?int {
+        return this->call(["ZREVRANK", key, member])->asIntOrNull();
+    }
+
+    // The members from position `start` to `stop`, lowest score first.
+    function zrange(string key, int start, int stop): string[] {
+        return this->call(["ZRANGE", key, to_string(start), to_string(stop)])->asStrings();
+    }
+
+    // The members from position `start` to `stop`, highest score first.
+    function zrevrange(string key, int start, int stop): string[] {
+        return this->call(["ZREVRANGE", key, to_string(start), to_string(stop)])->asStrings();
+    }
+
+    // zrange() with each member's score, in order.
+    function zrangeWithScores(string key, int start, int stop): map[string, double] {
+        return self::scores(this->call(["ZRANGE", key, to_string(start), to_string(stop), "WITHSCORES"]));
+    }
+
+    // zrevrange() with each member's score, in order.
+    function zrevrangeWithScores(string key, int start, int stop): map[string, double] {
+        return self::scores(this->call(["ZREVRANGE", key, to_string(start), to_string(stop), "WITHSCORES"]));
+    }
+
+    // The members scoring from `min` to `max` (as zcount takes them), lowest
+    // first; `count` of them from `offset`, or all when count is negative.
+    function zrangeByScore(string key, string min, string max, int offset = 0, int count = -1): string[] {
+        string[] args = ["ZRANGEBYSCORE", key, min, max];
+        if (offset != 0 || count >= 0) {
+            array_push(args, "LIMIT", to_string(offset), to_string(count));
+        }
+        return this->call(args)->asStrings();
+    }
+
+    private static function scores(Reply reply): map[string, double] {
+        Reply[] items = reply->asArray();
+        map[string, double] members = {};
+        int index = 0;
+        while (index + 1 < len(items)) {
+            members[items[index]->asString()] = items[index + 1]->asDouble();
+            index += 2;
+        }
+        return members;
+    }
+
+    // --- Pub/sub
+
+    // Sends `message` to `channel`; returns how many subscribers got it.
+    function publish(string channel, string message): int {
+        return this->call(["PUBLISH", channel, message])->asInt();
+    }
+
+    // --- Scripts
+
+    // Runs a Lua script with KEYS and ARGV, and returns what it returns.
+    function eval(string script, string[] keys = [], string[] args = []): Reply {
+        return this->call(concat(concat(["EVAL", script, to_string(len(keys))], keys), args));
+    }
+
+    // Runs a script loaded with scriptLoad, by its SHA1. Throws
+    // RedisException with kind() "NOSCRIPT" when the server doesn't have it.
+    function evalSha(string sha1, string[] keys = [], string[] args = []): Reply {
+        return this->call(concat(concat(["EVALSHA", sha1, to_string(len(keys))], keys), args));
+    }
+
+    // Loads a script into the server's script cache, and returns its SHA1.
+    function scriptLoad(string script): string {
+        return this->call(["SCRIPT", "LOAD", script])->asString();
+    }
+}
+
+// Commands queued to send together, from Redis::pipeline() or multi().
+// Each command() returns its Reply straight away, to read once exec() has
+// run. In a pipeline, an error reply doesn't throw: check isError(), or
+// read the reply, which throws then.
+final class Pipeline {
+    private function(Buffer): Reply[] sender;
+    private bool atomic;
+    private Buffer buffer;
+    private Reply[] queued = [];
+    private string[] names = [];
+    private bool ran = false;
+
+    function __construct(function(Buffer): Reply[] sender, bool atomic) {
+        this->sender = sender;
+        this->atomic = atomic;
+        this->buffer = new Buffer();
+        if (atomic) {
+            this->buffer->add(["MULTI"]);
+        }
+    }
+
+    // Queues a command.
+    function command(string ...args): Reply {
+        this->check();
+        this->buffer->add(args);
+        return this->queue(args[0] ?? "");
+    }
+
+    // Queues a command whose arguments are bytes.
+    function commandBytes(byte[] ...args): Reply {
+        this->check();
+        this->buffer->addBytes(args);
+        string name = "";
+        if (len(args) > 0) {
+            try {
+                name = bytes_to_string(args[0]);
+            } catch (InvalidUtf8Exception e) {
+            }
+        }
+        return this->queue(name);
+    }
+
+    private function check(): void {
+        if (this->ran) {
+            throw new RedisException("redis: this pipeline has already run");
+        }
+    }
+
+    private function queue(string name): Reply {
+        Reply reply = Reply::__pending();
+        array_push(this->queued, reply);
+        array_push(this->names, name);
+        return reply;
+    }
+
+    // How many commands are queued.
+    function size(): int {
+        return len(this->queued);
+    }
+
+    // Sends the commands and returns their replies, in order (the same
+    // Reply objects command() returned). A transaction returns null, and
+    // runs nothing, when a key it watches changed; it throws
+    // RedisException, and runs nothing, when Redis rejected one of its
+    // commands. A pipeline can run once.
+    function exec(): Reply[] {
+        this->check();
+        this->ran = true;
+        if (len(this->queued) == 0) {
+            return [];
+        }
+        if (this->atomic) {
+            this->buffer->add(["EXEC"]);
+        }
+        function(Buffer): Reply[] send = this->sender;
+        Reply[] replies = send(this->buffer);
+        if (!this->atomic) {
+            foreach (replies as index => reply) {
+                this->queued[index]->__fill(reply);
+            }
+            return this->queued;
+        }
+        Reply result = replies[len(replies) - 1];
+        if (result->isError()) {
+            // EXECABORT: say which command Redis refused to queue.
+            foreach (this->queued as index => reply) {
+                Reply refused = replies[index + 1];
+                if (refused->isError()) {
+                    RedisException cause = refused->__exception();
+                    throw new RedisException(f"redis: the transaction was discarded: command {index + 1} ({this->names[index]}) was refused: {cause->getMessage()}", cause->kind());
+                }
+            }
+            throw result->__exception();
+        }
+        if (result->isNull()) {
+            foreach (this->queued as reply) {
+                reply->__abandon("redis: the transaction didn't run: a key it watched changed");
+            }
+            return null;
+        }
+        foreach (result->asArray() as index => reply) {
+            this->queued[index]->__fill(reply);
+        }
+        return this->queued;
+    }
+}
+
+// Listens to pub/sub channels, on a connection of its own. foreach (or
+// receive) gives each message, and ends once nothing is subscribed.
+final class Subscription implements Iterator<Message> {
+    private Wire wire;
+    private Message[] pending = [];
+    private map[string, bool] channels = {};
+    private map[string, bool] patterns = {};
+    private Message lookahead = null;
+    private bool closed = false;
+
+    function __construct(Wire wire) {
+        this->wire = wire;
+    }
+
+    // Listens to more channels.
+    function subscribe(string ...channels): void {
+        this->change("SUBSCRIBE", channels);
+    }
+
+    // Stops listening to the channels; to all of them with none given.
+    function unsubscribe(string ...channels): void {
+        this->change("UNSUBSCRIBE", channels);
+    }
+
+    // Listens to the channels whose names match the patterns ("news.*").
+    function psubscribe(string ...patterns): void {
+        this->change("PSUBSCRIBE", patterns);
+    }
+
+    function punsubscribe(string ...patterns): void {
+        this->change("PUNSUBSCRIBE", patterns);
+    }
+
+    // The channels and patterns it listens to.
+    function channels(): string[] {
+        return map_keys(this->channels);
+    }
+
+    function patterns(): string[] {
+        return map_keys(this->patterns);
+    }
+
+    // Sends the command and reads its confirmations, one for each name, so
+    // the change has taken effect when it returns. Messages that arrive
+    // meanwhile are kept for receive().
+    private function change(string command, string[] names): void {
+        if (this->closed) {
+            throw new RedisException("redis: the subscription is closed");
+        }
+        bool all = len(names) == 0;
+        if (all && (command == "SUBSCRIBE" || command == "PSUBSCRIBE")) {
+            throw new InvalidArgumentException(f"redis: {strtolower(command)} needs at least one name");
+        }
+        Buffer buffer = new Buffer();
+        buffer->add(concat([command], names));
+        this->wire->send(buffer);
+        int expected = len(names);
+        if (all) {
+            // One confirmation for each, or one for none.
+            expected = command == "UNSUBSCRIBE" ? len(this->channels) : len(this->patterns);
+            if (expected == 0) {
+                expected = 1;
+            }
+        }
+        string confirmation = strtolower(command);
+        while (expected > 0) {
+            if (this->handle(this->wire->read()) == confirmation) {
+                expected--;
+            }
+        }
+    }
+
+    // Takes in one push from the server, and returns its kind.
+    private function handle(Reply reply): string {
+        if (reply->isError()) {
+            throw reply->__exception();
+        }
+        Reply[] items = reply->asArray();
+        string kind = items[0]->asString();
+        if (kind == "message") {
+            array_push(this->pending, new Message(items[1]->asString(), null, items[2]));
+        } else if (kind == "pmessage") {
+            array_push(this->pending, new Message(items[2]->asString(), items[1]->asString(), items[3]));
+        } else if (kind == "subscribe") {
+            this->channels[items[1]->asString()] = true;
+        } else if (kind == "unsubscribe") {
+            string channel = items[1]->asString();
+            if (channel != null) {
+                unset(this->channels[channel]);
+            }
+        } else if (kind == "psubscribe") {
+            this->patterns[items[1]->asString()] = true;
+        } else if (kind == "punsubscribe") {
+            string pattern = items[1]->asString();
+            if (pattern != null) {
+                unset(this->patterns[pattern]);
+            }
+        }
+        return kind;
+    }
+
+    // The next message, waiting for one to arrive; null once nothing is
+    // subscribed.
+    function receive(): Message {
+        if (this->lookahead != null) {
+            Message message = this->lookahead;
+            this->lookahead = null;
+            return message;
+        }
+        while (len(this->pending) == 0) {
+            if (this->closed || len(this->channels) + len(this->patterns) == 0) {
+                return null;
+            }
+            this->handle(this->wire->read());
+        }
+        return array_shift(this->pending);
+    }
+
+    function hasNext(): bool {
+        if (this->lookahead == null) {
+            this->lookahead = this->receive();
+        }
+        return this->lookahead != null;
+    }
+
+    function next(): Message {
+        return this->receive();
+    }
+
+    // Closes its connection. Closing twice does nothing.
+    function close(): void {
+        if (!this->closed) {
+            this->closed = true;
+            this->wire->close();
+        }
+    }
+}
+
+// One connection taken from a client's pool with Redis::connection(), for
+// one task's use, until close() gives it back. Use it for commands that
+// change the connection's state, such as WATCH:
+//
+//   Connection c = redis->connection();
+//   try {
+//       c->watch("balance");
+//       int balance = to_int(c->get("balance") ?? "0");
+//       Pipeline tx = c->multi();
+//       tx->command("SET", "balance", to_string(balance + 10));
+//       if (tx->exec() == null) {
+//           // "balance" changed after watch(): try again
+//       }
+//   } finally {
+//       c->close();
+//   }
+final class Connection extends Commands {
+    // Gives the wire back to the pool: with true when it failed.
+    private function(Wire, bool): void giveBack;
+    private Wire wire;
+    private bool broken = false;
+    private bool closed = false;
+    private bool watching = false;
+
+    function __construct(Wire wire, function(Wire, bool): void giveBack) {
+        this->wire = wire;
+        this->giveBack = giveBack;
+    }
+
+    protected function exchange(Buffer buffer): Reply[] {
+        if (this->closed) {
+            throw new RedisException("redis: the connection is closed");
+        }
+        try {
+            return this->wire->exchange(buffer);
+        } catch (Exception e) {
+            this->broken = true;
+            throw e;
+        }
+    }
+
+    // Watches keys for a transaction: multi()'s exec() then returns null,
+    // and runs nothing, if another client changes one of them first.
+    function watch(string ...keys): void {
+        this->call(concat(["WATCH"], keys));
+        this->watching = true;
+    }
+
+    function unwatch(): void {
+        this->call(["UNWATCH"]);
+        this->watching = false;
+    }
+
+    function pipeline(): Pipeline {
+        return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), false);
+    }
+
+    // A transaction on this connection, which watch() applies to.
+    function multi(): Pipeline {
+        return new Pipeline(function(Buffer buffer): Reply[] {
+            Reply[] replies = this->exchange(buffer);
+            this->watching = false;
+            return replies;
+        }, true);
+    }
+
+    // Gives the connection back to the pool (after UNWATCH, if it's
+    // watching keys). Closing it twice does nothing.
+    function close(): void {
+        if (this->closed) {
+            return;
+        }
+        if (this->watching && !this->broken) {
+            try {
+                this->unwatch();
+            } catch (Exception e) {
+                this->broken = true;
+            }
+        }
+        this->closed = true;
+        function(Wire, bool): void giveBack = this->giveBack;
+        giveBack(this->wire, this->broken);
+    }
+}
+
+// A client: a pool of connections to one Redis server, which tasks share.
+// Each command takes a connection that isn't in use, opening one if fewer
+// than `poolSize` are open, or waits for one to be free.
+final class Redis extends Commands {
+    private Options options;
+    private Wire[] idle = [];
+    private int open = 0;
+    // A channel for each task waiting for a connection, in the order they
+    // came; a waiter is sent a connection, or null to open one itself.
+    private Channel<Wire>[] waiters = [];
+    private bool closed = false;
+
+    private function __construct(Options options) {
+        this->options = options;
+    }
+
+    // Connects to the server at `url`:
+    //
+    //   redis://localhost:6379           the default
+    //   redis://:password@host:6379/2    with a password, database 2
+    //   redis://user:password@host       with an ACL user
+    //   rediss://host:6380               over TLS
+    //
+    // `poolSize` is the most connections it keeps open at once, and every
+    // connect, read, and write waits at most `timeout` seconds. It connects
+    // straight away, so a wrong address or password throws here.
+    static function connect(string url = "redis://localhost:6379", int poolSize = 10, int timeout = 30): Redis {
+        Redis client = new Redis(parse_options(url, poolSize, timeout));
+        client->release(client->acquire());
+        return client;
+    }
+
+    protected function exchange(Buffer buffer): Reply[] {
+        Wire wire = this->acquire();
+        Reply[] replies = null;
+        try {
+            replies = wire->exchange(buffer);
+        } catch (Exception e) {
+            this->discard(wire);
+            throw e;
+        }
+        this->release(wire);
+        return replies;
+    }
+
+    private function acquire(): Wire {
+        if (this->closed) {
+            throw new RedisException("redis: the client is closed");
+        }
+        if (len(this->idle) > 0) {
+            return array_pop(this->idle);
+        }
+        if (this->open < this->options->poolSize) {
+            return this->dial();
+        }
+        Channel<Wire> turn = new Channel<Wire>(1);
+        array_push(this->waiters, turn);
+        Wire wire = null;
+        try {
+            wire = turn->receive();
+        } catch (Exception e) {
+            // Cancelled, or the client was closed: give back what this task
+            // may have been sent meanwhile.
+            int at = array_search(turn, this->waiters);
+            if (at >= 0) {
+                array_splice(this->waiters, at, 1);
+            } else if (turn->size() > 0) {
+                Wire handed = turn->receive();
+                if (handed != null) {
+                    this->release(handed);
+                } else {
+                    this->passSlot();
+                }
+            }
+            if (this->closed) {
+                throw new RedisException("redis: the client is closed");
+            }
+            throw e;
+        }
+        if (wire == null) {
+            return this->dial();
+        }
+        return wire;
+    }
+
+    private function dial(): Wire {
+        this->open++;
+        try {
+            return Wire::open(this->options, this->options->timeout);
+        } catch (Exception e) {
+            this->open--;
+            this->passSlot();
+            throw e;
+        }
+    }
+
+    // A connection closed, so one more may open: let the first waiter do it.
+    private function passSlot(): void {
+        if (len(this->waiters) > 0 && !this->closed) {
+            Channel<Wire> turn = array_shift(this->waiters);
+            turn->send(null);
+        }
+    }
+
+    // Gives back a connection that's done with its command.
+    private function release(Wire wire): void {
+        if (this->closed) {
+            wire->close();
+            this->open--;
+            return;
+        }
+        if (len(this->waiters) > 0) {
+            Channel<Wire> turn = array_shift(this->waiters);
+            turn->send(wire);
+            return;
+        }
+        array_push(this->idle, wire);
+    }
+
+    // Closes a connection that failed: what it would read next is unknown.
+    private function discard(Wire wire): void {
+        try {
+            wire->close();
+        } catch (Exception e) {
+        }
+        this->open--;
+        this->passSlot();
+    }
+
+    // How many connections are open, and how many of them are idle.
+    function poolStats(): (int, int) {
+        return (this->open, len(this->idle));
+    }
+
+    // Queues commands to send together, in one write, and read together:
+    //
+    //   Pipeline pipe = redis->pipeline();
+    //   Reply visits = pipe->command("INCR", "visits");
+    //   pipe->command("EXPIRE", "visits", "3600");
+    //   pipe->exec();
+    //   print(visits->asInt());
+    function pipeline(): Pipeline {
+        return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), false);
+    }
+
+    // A pipeline that runs as a transaction (MULTI ... EXEC): its commands
+    // run together, with no other client's in between.
+    function multi(): Pipeline {
+        return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), true);
+    }
+
+    // A connection of the pool for this task alone, for commands that
+    // change the connection's state, such as WATCH. Call close() to give it
+    // back to the pool.
+    function connection(): Connection {
+        return new Connection(this->acquire(), function(Wire wire, bool failed): void {
+            if (failed) {
+                this->discard(wire);
+            } else {
+                this->release(wire);
+            }
+        });
+    }
+
+    // --- Blocking commands
+    //
+    // These wait for a value at the server, so each uses a connection of
+    // its own rather than holding one of the pool. A timeout of 0 waits
+    // until there's a value.
+
+    // Removes and returns the first element of the first of `keys` that
+    // isn't empty, as [key, element], waiting up to `timeout` seconds for
+    // one; null when the time runs out.
+    function blpop(double timeout, string ...keys): string[] {
+        return this->blocking(timeout, concat(["BLPOP"], keys))->asStrings();
+    }
+
+    // blpop() from the end of the list.
+    function brpop(double timeout, string ...keys): string[] {
+        return this->blocking(timeout, concat(["BRPOP"], keys))->asStrings();
+    }
+
+    private function blocking(double timeout, string[] command): Reply {
+        if (timeout < 0.0) {
+            throw new InvalidArgumentException("redis: a timeout can't be negative");
+        }
+        string[] args = command;
+        array_push(args, format_double(timeout));
+        Buffer buffer = new Buffer();
+        buffer->add(args);
+        Wire wire = Wire::open(this->options, this->waitLimit(timeout));
+        Reply reply = null;
+        try {
+            reply = wire->exchange(buffer)[0];
+        } finally {
+            wire->close();
+        }
+        if (reply->isError()) {
+            throw reply->__exception();
+        }
+        return reply;
+    }
+
+    // How long a connection that waits `timeout` seconds at the server
+    // waits for its reply.
+    private function waitLimit(double timeout): int {
+        if (timeout == 0.0) {
+            return 2000000;
+        }
+        return to_int(timeout) + 1 + this->options->timeout;
+    }
+
+    // --- Pub/sub
+
+    // Listens to channels, on a connection of its own:
+    //
+    //   Subscription news = redis->subscribe("news");
+    //   foreach (news as message) {
+    //       print(message->channel, message->payload());
+    //   }
+    function subscribe(string ...channels): Subscription {
+        Subscription subscription = new Subscription(Wire::open(this->options, 2000000));
+        if (len(channels) > 0) {
+            subscription->subscribe(...channels);
+        }
+        return subscription;
+    }
+
+    // Listens to the channels whose names match the patterns ("news.*").
+    function psubscribe(string ...patterns): Subscription {
+        Subscription subscription = new Subscription(Wire::open(this->options, 2000000));
+        subscription->psubscribe(...patterns);
+        return subscription;
+    }
+
+    // Closes the pool's connections: the idle ones now, and the others when
+    // their commands finish. Commands after this throw RedisException.
+    function close(): void {
+        if (this->closed) {
+            return;
+        }
+        this->closed = true;
+        foreach (this->idle as wire) {
+            try {
+                wire->close();
+            } catch (Exception e) {
+            }
+        }
+        this->open -= len(this->idle);
+        this->idle = [];
+        foreach (this->waiters as turn) {
+            turn->close();
+        }
+        this->waiters = [];
+    }
+}
