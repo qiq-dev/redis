@@ -23,6 +23,7 @@
 
 import Socket, Url from "std/net";
 import Channel from "std/async";
+import hrtime from "std/time";
 
 // An error reply from Redis, such as "WRONGTYPE Operation against a key
 // holding the wrong kind of value", or a misuse of the client itself.
@@ -535,15 +536,21 @@ private function parse_options(string url, int poolSize, int timeout): Options {
 // One connection to the server, ready for commands (authenticated, with
 // its database selected).
 private final class Wire {
-    private Socket socket;
+    // The longest a socket can wait, in seconds (about 23 days): "forever".
+    const int FOREVER = 2000000;
 
-    private function __construct(Socket socket) {
+    private Socket socket;
+    // How long each read and write waits, unless a command says otherwise.
+    private int timeout;
+
+    private function __construct(Socket socket, int timeout) {
         this->socket = socket;
+        this->timeout = timeout;
     }
 
-    // Connects; each read and write waits at most `timeout` seconds.
-    static function open(Options options, int timeout): Wire {
-        Wire wire = new Wire(Socket::connect(options->host, options->port, options->tls, timeout));
+    // Connects; each read and write waits at most options->timeout seconds.
+    static function open(Options options): Wire {
+        Wire wire = new Wire(Socket::connect(options->host, options->port, options->tls, options->timeout), options->timeout);
         try {
             if (options->password != null) {
                 if (options->user != null) {
@@ -575,19 +582,56 @@ private final class Wire {
         buffer->writeTo(this->socket);
     }
 
-    // Sends the buffer's commands and reads a reply for each.
-    function exchange(Buffer buffer): Reply[] {
-        buffer->writeTo(this->socket);
-        Reply[] replies = new Reply[buffer->count()];
-        foreach (range(buffer->count()) as index) {
-            replies[index] = this->read();
+    // Sends the buffer's commands and reads a reply for each. `wait` is how
+    // many seconds the server may hold a reply back, as a blocking command
+    // does (BLPOP), on top of the usual timeout; negative for no limit.
+    function exchange(Buffer buffer, int wait = 0): Reply[] {
+        if (wait != 0) {
+            this->socket->setTimeout(wait < 0 ? Wire::FOREVER : this->timeout + wait);
         }
-        return replies;
+        try {
+            buffer->writeTo(this->socket);
+            Reply[] replies = new Reply[buffer->count()];
+            foreach (range(buffer->count()) as index) {
+                replies[index] = this->read();
+            }
+            return replies;
+        } finally {
+            if (wait != 0) {
+                this->socket->setTimeout(this->timeout);
+            }
+        }
     }
 
     // The next reply.
     function read(): Reply {
-        string line = this->socket->readLine();
+        return this->parse(this->socket->readLine());
+    }
+
+    // The next reply, waiting at most `seconds` for it to start (with no
+    // limit when it's 0), or null when none starts in time. Only the wait
+    // for its first line has that limit; the rest is read as read() reads.
+    // A timeout that falls inside the first line, which arrives at once in
+    // practice (it's a few bytes at the start of the server's write), would
+    // lose what it read of it.
+    function readWithin(int seconds): Reply {
+        this->socket->setTimeout(seconds == 0 ? Wire::FOREVER : seconds);
+        string line = null;
+        try {
+            line = this->socket->readLine();
+        } catch (NetworkException e) {
+            if (str_starts_with(e->getMessage(), "timed out")) {
+                return null;
+            }
+            throw e;
+        } finally {
+            this->socket->setTimeout(this->timeout);
+        }
+        return this->parse(line);
+    }
+
+    // The reply that starts with `line`.
+    private function parse(string line): Reply {
         if (line == null) {
             throw new NetworkException("redis: the server closed the connection");
         }
@@ -706,8 +750,10 @@ final class KeyScan implements Iterator<string> {
 
 // The commands that Redis (a pool) and Connection (one connection) share.
 abstract class Commands {
-    // Sends the commands and returns their replies, errors included.
-    abstract protected function exchange(Buffer buffer): Reply[];
+    // Sends the commands and returns their replies, errors included. `wait`
+    // is how many seconds the server may hold a reply back (see
+    // Wire::exchange).
+    abstract protected function exchange(Buffer buffer, int wait = 0): Reply[];
 
     // Sends any command, and returns its reply. Throws RedisException when
     // Redis replies with an error.
@@ -1203,6 +1249,38 @@ abstract class Commands {
         return members;
     }
 
+    // --- Blocking commands
+
+    // Removes and returns the first element of the first of `keys` that
+    // isn't empty, as [key, element], waiting up to `timeout` seconds for
+    // one (0 waits until there is one); null when the time runs out. The
+    // connection is busy while it waits, so on a Redis client each waiting
+    // call holds one of the pool's connections.
+    function blpop(double timeout, string ...keys): string[] {
+        return this->blocking(timeout, concat(["BLPOP"], keys))->asStrings();
+    }
+
+    // blpop() from the end of the list.
+    function brpop(double timeout, string ...keys): string[] {
+        return this->blocking(timeout, concat(["BRPOP"], keys))->asStrings();
+    }
+
+    private function blocking(double timeout, string[] command): Reply {
+        if (timeout < 0.0) {
+            throw new InvalidArgumentException("redis: a timeout can't be negative");
+        }
+        string[] args = command;
+        array_push(args, format_double(timeout));
+        Buffer buffer = new Buffer();
+        buffer->add(args);
+        // Whole seconds the server may wait, rounded up; -1 for no limit.
+        int wait = -1;
+        if (timeout > 0.0) {
+            wait = to_int(timeout) + 1;
+        }
+        return self::checked(this->exchange(buffer, wait)[0]);
+    }
+
     // --- Pub/sub
 
     // Sends `message` to `channel`; returns how many subscribers got it.
@@ -1437,19 +1515,38 @@ final class Subscription implements Iterator<Message> {
         return kind;
     }
 
-    // The next message, waiting for one to arrive; null once nothing is
-    // subscribed.
-    function receive(): Message {
+    // The next message, waiting for one to arrive: up to `timeout` seconds,
+    // or until one comes with 0. Null when the time runs out, or once
+    // nothing is subscribed (channels() and patterns() tell which). After a
+    // timeout the subscription goes on as before.
+    function receive(int timeout = 0): Message {
+        if (timeout < 0) {
+            throw new InvalidArgumentException("redis: a timeout can't be negative");
+        }
         if (this->lookahead != null) {
             Message message = this->lookahead;
             this->lookahead = null;
             return message;
         }
+        int deadline = hrtime() + timeout * 1000000000;
         while (len(this->pending) == 0) {
             if (this->closed || len(this->channels) + len(this->patterns) == 0) {
                 return null;
             }
-            this->handle(this->wire->read());
+            int wait = 0;
+            if (timeout > 0) {
+                int left = deadline - hrtime();
+                if (left <= 0) {
+                    return null;
+                }
+                // Whole seconds, rounded up, as the socket waits.
+                wait = (left + 999999999) / 1000000000;
+            }
+            Reply reply = this->wire->readWithin(wait);
+            if (reply == null) {
+                return null;
+            }
+            this->handle(reply);
         }
         return array_shift(this->pending);
     }
@@ -1503,12 +1600,12 @@ final class Connection extends Commands {
         this->giveBack = giveBack;
     }
 
-    protected function exchange(Buffer buffer): Reply[] {
+    protected function exchange(Buffer buffer, int wait = 0): Reply[] {
         if (this->closed) {
             throw new RedisException("redis: the connection is closed");
         }
         try {
-            return this->wire->exchange(buffer);
+            return this->wire->exchange(buffer, wait);
         } catch (Exception e) {
             this->broken = true;
             throw e;
@@ -1591,11 +1688,11 @@ final class Redis extends Commands {
         return client;
     }
 
-    protected function exchange(Buffer buffer): Reply[] {
+    protected function exchange(Buffer buffer, int wait = 0): Reply[] {
         Wire wire = this->acquire();
         Reply[] replies = null;
         try {
-            replies = wire->exchange(buffer);
+            replies = wire->exchange(buffer, wait);
         } catch (Exception e) {
             this->discard(wire);
             throw e;
@@ -1647,7 +1744,7 @@ final class Redis extends Commands {
     private function dial(): Wire {
         this->open++;
         try {
-            return Wire::open(this->options, this->options->timeout);
+            return Wire::open(this->options);
         } catch (Exception e) {
             this->open--;
             this->passSlot();
@@ -1723,54 +1820,6 @@ final class Redis extends Commands {
         });
     }
 
-    // --- Blocking commands
-    //
-    // These wait for a value at the server, so each uses a connection of
-    // its own rather than holding one of the pool. A timeout of 0 waits
-    // until there's a value.
-
-    // Removes and returns the first element of the first of `keys` that
-    // isn't empty, as [key, element], waiting up to `timeout` seconds for
-    // one; null when the time runs out.
-    function blpop(double timeout, string ...keys): string[] {
-        return this->blocking(timeout, concat(["BLPOP"], keys))->asStrings();
-    }
-
-    // blpop() from the end of the list.
-    function brpop(double timeout, string ...keys): string[] {
-        return this->blocking(timeout, concat(["BRPOP"], keys))->asStrings();
-    }
-
-    private function blocking(double timeout, string[] command): Reply {
-        if (timeout < 0.0) {
-            throw new InvalidArgumentException("redis: a timeout can't be negative");
-        }
-        string[] args = command;
-        array_push(args, format_double(timeout));
-        Buffer buffer = new Buffer();
-        buffer->add(args);
-        Wire wire = Wire::open(this->options, this->waitLimit(timeout));
-        Reply reply = null;
-        try {
-            reply = wire->exchange(buffer)[0];
-        } finally {
-            wire->close();
-        }
-        if (reply->isError()) {
-            throw reply->__exception();
-        }
-        return reply;
-    }
-
-    // How long a connection that waits `timeout` seconds at the server
-    // waits for its reply.
-    private function waitLimit(double timeout): int {
-        if (timeout == 0.0) {
-            return 2000000;
-        }
-        return to_int(timeout) + 1 + this->options->timeout;
-    }
-
     // --- Pub/sub
 
     // Listens to channels, on a connection of its own:
@@ -1780,7 +1829,7 @@ final class Redis extends Commands {
     //       print(message->channel, message->payload());
     //   }
     function subscribe(string ...channels): Subscription {
-        Subscription subscription = new Subscription(Wire::open(this->options, 2000000));
+        Subscription subscription = new Subscription(Wire::open(this->options));
         if (len(channels) > 0) {
             subscription->subscribe(...channels);
         }
@@ -1789,7 +1838,7 @@ final class Redis extends Commands {
 
     // Listens to the channels whose names match the patterns ("news.*").
     function psubscribe(string ...patterns): Subscription {
-        Subscription subscription = new Subscription(Wire::open(this->options, 2000000));
+        Subscription subscription = new Subscription(Wire::open(this->options));
         subscription->psubscribe(...patterns);
         return subscription;
     }

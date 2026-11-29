@@ -151,7 +151,7 @@ A `Connection` has the same command methods as `Redis`.
 
 ## Blocking commands
 
-`blpop` and `brpop` wait up to `timeout` seconds (0 means forever) for an element. They return `[key, element]`, or null if the time runs out. Each call uses a connection of its own, so a long wait doesn't hold a connection of the pool:
+`blpop` and `brpop` wait up to `timeout` seconds (0 means forever) for an element. They return `[key, element]`, or null if the time runs out. The wait may be longer than the client's `timeout`: the connection waits longer for that one reply. While it waits, it's busy, so give the pool enough connections for your blocking calls as well as your other commands:
 
 ```qiq
 while (true) {
@@ -175,7 +175,16 @@ foreach (news as message) {
 news->close();
 ```
 
-A `Message` has `channel`, `pattern` (the pattern that matched, for `psubscribe`, otherwise null), `payload()`, and `payloadBytes()`. While listening, you can change what it listens to with `subscribe`, `unsubscribe`, `psubscribe`, and `punsubscribe`. `receive()` reads one message at a time, and returns null once nothing is subscribed. To publish, call `redis->publish(channel, message)` on the client.
+A `Message` has `channel`, `pattern` (the pattern that matched, for `psubscribe`, otherwise null), `payload()`, and `payloadBytes()`. While listening, you can change what it listens to with `subscribe`, `unsubscribe`, `psubscribe`, and `punsubscribe`. `receive()` reads one message at a time, and returns null once nothing is subscribed. `receive(timeout)` waits at most `timeout` seconds, and returns null if no message arrives in that time. The subscription keeps working afterwards, so a loop can do other work between messages:
+
+```qiq
+while (running) {
+    Message message = news->receive(5);
+    if (message != null) {
+        handle(message);
+    }
+}
+``` To publish, call `redis->publish(channel, message)` on the client.
 
 ## Running the tests
 

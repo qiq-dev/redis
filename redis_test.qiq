@@ -5,7 +5,7 @@
 import Test from "std/testing";
 import getenv from "std/os";
 import spawn, launch, Task, Job, with_timeout, TimeoutException from "std/async";
-import usleep from "std/time";
+import usleep, hrtime from "std/time";
 import Redis, Reply, ReplyType, RedisException, Pipeline, Connection, Subscription, Message, KeyScan, Buffer, format_double, parse_options, Options from "github.com/qiq-dev/redis";
 
 function server_url(): string {
@@ -498,9 +498,74 @@ class RedisTest {
         producer->join();
         r->rpush("qiqtest:queue", "a", "b");
         t->equal(r->brpop(1.0, "qiqtest:queue"), ["qiqtest:queue", "b"]);
-        // The pool stayed free while it waited.
         (int open, int idle) = r->poolStats();
         t->equal(idle, open);
+
+        Connection c = r->connection();
+        try {
+            t->equal(c->blpop(1.0, "qiqtest:queue"), ["qiqtest:queue", "a"]);
+            t->equal(c->blpop(0.1, "qiqtest:queue"), null);
+        } finally {
+            c->close();
+        }
+    }
+
+    // A blocking command may wait longer than the client's timeout: its
+    // connection waits longer for that reply, then goes back to the usual.
+    public function test_blocking_pop_outlasts_the_timeout(Test t): void {
+        this->need(t);
+        Redis quick = Redis::connect(server_url(), poolSize: 1, timeout: 1);
+        try {
+            int start = hrtime();
+            t->equal(quick->blpop(2.0, "qiqtest:slow"), null);
+            int took = (hrtime() - start) / 1000000;
+            t->isTrue(took >= 1900 && took < 3500, f"took {took} ms");
+            Job producer = launch(function(): void {
+                usleep(1500000);
+                quick->rpush("qiqtest:slow", "late");
+            });
+            // A second connection is needed for rpush while this one waits.
+            Redis waiter = Redis::connect(server_url(), poolSize: 1, timeout: 1);
+            try {
+                t->equal(waiter->blpop(0.0, "qiqtest:slow"), ["qiqtest:slow", "late"]);
+                t->equal(waiter->ping(), "PONG");
+                (int open, int idle) = waiter->poolStats();
+                t->equal(open, 1);
+            } finally {
+                waiter->close();
+            }
+            producer->join();
+            t->equal(quick->ping(), "PONG");
+            (int open, int idle) = quick->poolStats();
+            t->equal(open, 1);
+        } finally {
+            quick->close();
+        }
+    }
+
+    public function test_receive_with_a_timeout(Test t): void {
+        this->need(t);
+        Redis quick = Redis::connect(server_url(), timeout: 1);
+        try {
+            Subscription sub = quick->subscribe("qiqtest:quiet");
+            int start = hrtime();
+            t->equal(sub->receive(1), null);
+            int took = (hrtime() - start) / 1000000;
+            t->isTrue(took >= 900 && took < 2500, f"took {took} ms");
+            // Still subscribed, and receive() waits past the client's timeout.
+            t->equal(sub->channels(), ["qiqtest:quiet"]);
+            Job publisher = launch(function(): void {
+                usleep(1500000);
+                quick->publish("qiqtest:quiet", "finally");
+            });
+            t->equal(sub->receive()->payload(), "finally");
+            publisher->join();
+            quick->publish("qiqtest:quiet", "again");
+            t->equal(sub->receive(5)->payload(), "again");
+            sub->close();
+        } finally {
+            quick->close();
+        }
     }
 
     public function test_pubsub(Test t): void {
