@@ -12,7 +12,7 @@
 // which returns the raw Reply:
 //
 //   Reply reply = redis->command("OBJECT", "ENCODING", "greeting");
-//   print(reply->asString());                 // embstr
+//   print(reply->string());                 // embstr
 //
 // Server errors throw RedisException; a dropped or refused connection
 // throws NetworkException. Missing values are null: get() of a key that
@@ -68,8 +68,8 @@ enum ReplyType {
 }
 
 // One reply from Redis. Read it with the method for the type you expect:
-// asString(), asInt(), asDouble(), asBool(), asBytes(), asArray(),
-// asStrings(), or asMap().
+// string(), int(), double(), bool(), bytes(), array(),
+// strings(), or map().
 // Each throws RedisException when the reply can't be read that way, such
 // as int() of an array, or of text that isn't a number.
 final class Reply {
@@ -178,7 +178,7 @@ final class Reply {
             try {
                 this->text = bytes_to_string(this->data);
             } catch (InvalidUtf8Exception e) {
-                throw new RedisException(f"redis: the reply ({len(this->data)} bytes) isn't UTF-8 text, or holds a 0 byte: read it with asBytes()");
+                throw new RedisException(f"redis: the reply ({len(this->data)} bytes) isn't UTF-8 text, or holds a 0 byte: read it with bytes()");
             }
         }
         return this->text;
@@ -186,7 +186,7 @@ final class Reply {
 
     // The reply as text: a string, a status, or an integer's digits; null
     // for nil.
-    function asString(): string {
+    function string(): string {
         this->ready();
         switch (this->kind) {
             case ReplyType::Bulk:
@@ -198,12 +198,12 @@ final class Reply {
             case ReplyType::Nil:
                 return null;
             case ReplyType::Error, ReplyType::Array:
-                throw this->wrong("text", "; read it with asArray() or asStrings()");
+                throw this->wrong("text", "; read it with array() or strings()");
         }
     }
 
     // The reply's bytes, for binary values; null for nil.
-    function asBytes(): byte[] {
+    function bytes(): byte[] {
         this->ready();
         switch (this->kind) {
             case ReplyType::Bulk:
@@ -220,57 +220,57 @@ final class Reply {
     }
 
     // An integer reply, or a string holding one ("42").
-    function asInt(): int {
+    function int(): int {
         this->ready();
         if (this->kind == ReplyType::Integer) {
             return this->number;
         }
         if (this->kind == ReplyType::Bulk || this->kind == ReplyType::Status) {
-            string text = this->asString();
+            string text = this->string();
             try {
                 return to_int(text);
             } catch (InvalidArgumentException e) {
                 throw new RedisException(f"redis: the reply \"{text}\" isn't an integer");
             }
         }
-        throw this->wrong("an integer", this->kind == ReplyType::Nil ? "; read it with asIntOrNull()" : "");
+        throw this->wrong("an integer", this->kind == ReplyType::Nil ? "; read it with intOrNull()" : "");
     }
 
     // An integer, or null for nil.
-    function asIntOrNull(): ?int {
+    function intOrNull(): ?int {
         if (this->isNull()) {
             return null;
         }
-        return this->asInt();
+        return this->int();
     }
 
     // A number: a string holding one ("3.5", "inf"), or an integer.
-    function asDouble(): double {
+    function double(): double {
         this->ready();
         if (this->kind == ReplyType::Integer) {
             return to_double(this->number);
         }
         if (this->kind == ReplyType::Bulk || this->kind == ReplyType::Status) {
-            string text = this->asString();
+            string text = this->string();
             try {
                 return to_double(text);
             } catch (InvalidArgumentException e) {
                 throw new RedisException(f"redis: the reply \"{text}\" isn't a number");
             }
         }
-        throw this->wrong("a number", this->kind == ReplyType::Nil ? "; read it with asDoubleOrNull()" : "");
+        throw this->wrong("a number", this->kind == ReplyType::Nil ? "; read it with doubleOrNull()" : "");
     }
 
     // A number, or null for nil.
-    function asDoubleOrNull(): ?double {
+    function doubleOrNull(): ?double {
         if (this->isNull()) {
             return null;
         }
-        return this->asDouble();
+        return this->double();
     }
 
     // An integer as a bool (1 is true, 0 false), OK as true, nil as false.
-    function asBool(): bool {
+    function bool(): bool {
         this->ready();
         switch (this->kind) {
             case ReplyType::Integer:
@@ -278,7 +278,7 @@ final class Reply {
             case ReplyType::Status:
                 return this->text == "OK";
             case ReplyType::Bulk:
-                return this->asInt() != 0;
+                return this->int() != 0;
             case ReplyType::Nil:
                 return false;
             case ReplyType::Error, ReplyType::Array:
@@ -287,7 +287,7 @@ final class Reply {
     }
 
     // An array's elements; null for nil.
-    function asArray(): Reply[] {
+    function array(): Reply[] {
         this->ready();
         if (this->kind == ReplyType::Array) {
             return this->items;
@@ -299,22 +299,22 @@ final class Reply {
     }
 
     // An array of strings, with null for its nil elements; null for nil.
-    function asStrings(): string[] {
-        Reply[] items = this->asArray();
+    function strings(): string[] {
+        Reply[] items = this->array();
         if (items == null) {
             return null;
         }
         string[] texts = new string[len(items)];
         foreach (items as index => item) {
-            texts[index] = item->asString();
+            texts[index] = item->string();
         }
         return texts;
     }
 
     // An array of names and values (as HGETALL and CONFIG GET reply) as a
     // map, in the order Redis gives them; null for nil.
-    function asMap(): map[string, string] {
-        Reply[] items = this->asArray();
+    function map(): map[string, string] {
+        Reply[] items = this->array();
         if (items == null) {
             return null;
         }
@@ -324,7 +324,7 @@ final class Reply {
         map[string, string] entries = {};
         int index = 0;
         while (index < len(items)) {
-            entries[items[index]->asString()] = items[index + 1]->asString();
+            entries[items[index]->string()] = items[index + 1]->string();
             index += 2;
         }
         return entries;
@@ -368,12 +368,12 @@ final class Message {
 
     // The message's text.
     function payload(): string {
-        return this->body->asString();
+        return this->body->string();
     }
 
     // The message's bytes, for binary messages.
     function payloadBytes(): byte[] {
-        return this->body->asBytes();
+        return this->body->bytes();
     }
 
     function __toString(): string {
@@ -424,18 +424,18 @@ abstract class Commands {
     // PONG, or `message` back.
     function ping(string message = null): string {
         if (message == null) {
-            return this->call(["PING"])->asString();
+            return this->call(["PING"])->string();
         }
-        return this->call(["PING", message])->asString();
+        return this->call(["PING", message])->string();
     }
 
     function echo(string message): string {
-        return this->call(["ECHO", message])->asString();
+        return this->call(["ECHO", message])->string();
     }
 
     // How many keys the database has.
     function dbSize(): int {
-        return this->call(["DBSIZE"])->asInt();
+        return this->call(["DBSIZE"])->int();
     }
 
     // Deletes every key in the database.
@@ -446,21 +446,21 @@ abstract class Commands {
     // The server's INFO text, or one section of it ("memory").
     function info(string section = null): string {
         if (section == null) {
-            return this->call(["INFO"])->asString();
+            return this->call(["INFO"])->string();
         }
-        return this->call(["INFO", section])->asString();
+        return this->call(["INFO", section])->string();
     }
 
     // --- Strings
 
     // The value of `key`, or null when it doesn't exist.
     function get(string key): string {
-        return this->call(["GET", key])->asString();
+        return this->call(["GET", key])->string();
     }
 
     // The value of `key` as bytes, or null when it doesn't exist.
     function getBytes(string key): byte[] {
-        return this->call(["GET", key])->asBytes();
+        return this->call(["GET", key])->bytes();
     }
 
     // Sets `key` to `value`. `ex` (seconds) or `px` (milliseconds) make it
@@ -508,7 +508,7 @@ abstract class Commands {
 
     // The values of `keys`, in order, with null for those that don't exist.
     function mget(string ...keys): string[] {
-        return this->call(concat(["MGET"], keys))->asStrings();
+        return this->call(concat(["MGET"], keys))->strings();
     }
 
     // Sets every key in `values`.
@@ -522,89 +522,89 @@ abstract class Commands {
 
     // Gets the value of `key` and deletes it; null when it doesn't exist.
     function getDel(string key): string {
-        return this->call(["GETDEL", key])->asString();
+        return this->call(["GETDEL", key])->string();
     }
 
     // Adds 1 to the integer in `key` (0 when it doesn't exist) and returns it.
     function incr(string key): int {
-        return this->call(["INCR", key])->asInt();
+        return this->call(["INCR", key])->int();
     }
 
     function incrBy(string key, int increment): int {
-        return this->call(["INCRBY", key, to_string(increment)])->asInt();
+        return this->call(["INCRBY", key, to_string(increment)])->int();
     }
 
     function incrByFloat(string key, double increment): double {
-        return this->call(["INCRBYFLOAT", key, format_double(increment)])->asDouble();
+        return this->call(["INCRBYFLOAT", key, format_double(increment)])->double();
     }
 
     function decr(string key): int {
-        return this->call(["DECR", key])->asInt();
+        return this->call(["DECR", key])->int();
     }
 
     function decrBy(string key, int decrement): int {
-        return this->call(["DECRBY", key, to_string(decrement)])->asInt();
+        return this->call(["DECRBY", key, to_string(decrement)])->int();
     }
 
     // Appends `value` to `key`'s value, and returns its new length in bytes.
     function append(string key, string value): int {
-        return this->call(["APPEND", key, value])->asInt();
+        return this->call(["APPEND", key, value])->int();
     }
 
     // The length of `key`'s value in bytes.
     function strlen(string key): int {
-        return this->call(["STRLEN", key])->asInt();
+        return this->call(["STRLEN", key])->int();
     }
 
     // --- Keys
 
     // Deletes the keys, and returns how many existed.
     function del(string ...keys): int {
-        return this->call(concat(["DEL"], keys))->asInt();
+        return this->call(concat(["DEL"], keys))->int();
     }
 
     // del(), with the memory freed in the background.
     function unlink(string ...keys): int {
-        return this->call(concat(["UNLINK"], keys))->asInt();
+        return this->call(concat(["UNLINK"], keys))->int();
     }
 
     // How many of the keys exist (a key given twice counts twice).
     function exists(string ...keys): int {
-        return this->call(concat(["EXISTS"], keys))->asInt();
+        return this->call(concat(["EXISTS"], keys))->int();
     }
 
     // Makes `key` expire in `seconds`; false when it doesn't exist.
     function expire(string key, int seconds): bool {
-        return this->call(["EXPIRE", key, to_string(seconds)])->asBool();
+        return this->call(["EXPIRE", key, to_string(seconds)])->bool();
     }
 
     function pexpire(string key, int milliseconds): bool {
-        return this->call(["PEXPIRE", key, to_string(milliseconds)])->asBool();
+        return this->call(["PEXPIRE", key, to_string(milliseconds)])->bool();
     }
 
     // Makes `key` expire at a Unix timestamp, in seconds.
     function expireAt(string key, int timestamp): bool {
-        return this->call(["EXPIREAT", key, to_string(timestamp)])->asBool();
+        return this->call(["EXPIREAT", key, to_string(timestamp)])->bool();
     }
 
     // Seconds until `key` expires: -1 when it doesn't expire, -2 when it
     // doesn't exist.
     function ttl(string key): int {
-        return this->call(["TTL", key])->asInt();
+        return this->call(["TTL", key])->int();
     }
 
     function pttl(string key): int {
-        return this->call(["PTTL", key])->asInt();
+        return this->call(["PTTL", key])->int();
     }
 
     // Removes `key`'s expiry; false when it had none or doesn't exist.
     function persist(string key): bool {
-        return this->call(["PERSIST", key])->asBool();
+        return this->call(["PERSIST", key])->bool();
     }
 
     // "string", "list", "set", "zset", "hash", "stream", or "none".
     function type(string key): string {
-        return this->call(["TYPE", key])->asString();
+        return this->call(["TYPE", key])->string();
     }
 
     function rename(string key, string newKey): void {
@@ -613,13 +613,13 @@ abstract class Commands {
 
     // Renames `key` unless `newKey` exists; returns whether it did.
     function renameNx(string key, string newKey): bool {
-        return this->call(["RENAMENX", key, newKey])->asBool();
+        return this->call(["RENAMENX", key, newKey])->bool();
     }
 
     // Every key matching `pattern`. It blocks the server while it looks
     // through every key, so prefer scan() on a large database.
     function keys(string pattern): string[] {
-        return this->call(["KEYS", pattern])->asStrings();
+        return this->call(["KEYS", pattern])->strings();
     }
 
     // The keys matching `pattern`, a batch at a time, for foreach:
@@ -637,12 +637,12 @@ abstract class Commands {
 
     // A field of the hash `key`, or null when it doesn't exist.
     function hget(string key, string field): string {
-        return this->call(["HGET", key, field])->asString();
+        return this->call(["HGET", key, field])->string();
     }
 
     // Sets a field; returns whether it's new.
     function hset(string key, string field, string value): bool {
-        return this->call(["HSET", key, field, value])->asInt() == 1;
+        return this->call(["HSET", key, field, value])->int() == 1;
     }
 
     // Sets several fields; returns how many are new.
@@ -651,51 +651,51 @@ abstract class Commands {
         foreach (fields as field => value) {
             array_push(args, field, value);
         }
-        return this->call(args)->asInt();
+        return this->call(args)->int();
     }
 
     // Sets a field unless it exists; returns whether it did.
     function hsetNx(string key, string field, string value): bool {
-        return this->call(["HSETNX", key, field, value])->asBool();
+        return this->call(["HSETNX", key, field, value])->bool();
     }
 
     // The values of `fields`, in order, with null for those that don't exist.
     function hmget(string key, string ...fields): string[] {
-        return this->call(concat(["HMGET", key], fields))->asStrings();
+        return this->call(concat(["HMGET", key], fields))->strings();
     }
 
     // Every field and value of the hash; {} when it doesn't exist.
     function hgetAll(string key): map[string, string] {
-        return this->call(["HGETALL", key])->asMap();
+        return this->call(["HGETALL", key])->map();
     }
 
     // Deletes fields; returns how many existed.
     function hdel(string key, string ...fields): int {
-        return this->call(concat(["HDEL", key], fields))->asInt();
+        return this->call(concat(["HDEL", key], fields))->int();
     }
 
     function hexists(string key, string field): bool {
-        return this->call(["HEXISTS", key, field])->asBool();
+        return this->call(["HEXISTS", key, field])->bool();
     }
 
     function hincrBy(string key, string field, int increment): int {
-        return this->call(["HINCRBY", key, field, to_string(increment)])->asInt();
+        return this->call(["HINCRBY", key, field, to_string(increment)])->int();
     }
 
     function hincrByFloat(string key, string field, double increment): double {
-        return this->call(["HINCRBYFLOAT", key, field, format_double(increment)])->asDouble();
+        return this->call(["HINCRBYFLOAT", key, field, format_double(increment)])->double();
     }
 
     function hkeys(string key): string[] {
-        return this->call(["HKEYS", key])->asStrings();
+        return this->call(["HKEYS", key])->strings();
     }
 
     function hvals(string key): string[] {
-        return this->call(["HVALS", key])->asStrings();
+        return this->call(["HVALS", key])->strings();
     }
 
     function hlen(string key): int {
-        return this->call(["HLEN", key])->asInt();
+        return this->call(["HLEN", key])->int();
     }
 
     // --- Lists
@@ -703,36 +703,36 @@ abstract class Commands {
     // Adds values to the front of the list (the last ends up first), and
     // returns its new length.
     function lpush(string key, string ...values): int {
-        return this->call(concat(["LPUSH", key], values))->asInt();
+        return this->call(concat(["LPUSH", key], values))->int();
     }
 
     // Adds values to the end of the list, and returns its new length.
     function rpush(string key, string ...values): int {
-        return this->call(concat(["RPUSH", key], values))->asInt();
+        return this->call(concat(["RPUSH", key], values))->int();
     }
 
     // Removes and returns the first element; null when the list is empty.
     function lpop(string key): string {
-        return this->call(["LPOP", key])->asString();
+        return this->call(["LPOP", key])->string();
     }
 
     function rpop(string key): string {
-        return this->call(["RPOP", key])->asString();
+        return this->call(["RPOP", key])->string();
     }
 
     // The elements from `start` to `stop`, inclusive; negative positions
     // count from the end, so lrange(key, 0, -1) is the whole list.
     function lrange(string key, int start, int stop): string[] {
-        return this->call(["LRANGE", key, to_string(start), to_string(stop)])->asStrings();
+        return this->call(["LRANGE", key, to_string(start), to_string(stop)])->strings();
     }
 
     function llen(string key): int {
-        return this->call(["LLEN", key])->asInt();
+        return this->call(["LLEN", key])->int();
     }
 
     // The element at `index`, or null when there's none.
     function lindex(string key, int index): string {
-        return this->call(["LINDEX", key, to_string(index)])->asString();
+        return this->call(["LINDEX", key, to_string(index)])->string();
     }
 
     function lset(string key, int index, string value): void {
@@ -742,7 +742,7 @@ abstract class Commands {
     // Removes elements equal to `value`: the first `count` (the last when
     // it's negative, every one for 0). Returns how many it removed.
     function lrem(string key, int count, string value): int {
-        return this->call(["LREM", key, to_string(count), value])->asInt();
+        return this->call(["LREM", key, to_string(count), value])->int();
     }
 
     // Keeps only the elements from `start` to `stop`.
@@ -754,43 +754,43 @@ abstract class Commands {
 
     // Adds members; returns how many are new.
     function sadd(string key, string ...members): int {
-        return this->call(concat(["SADD", key], members))->asInt();
+        return this->call(concat(["SADD", key], members))->int();
     }
 
     // Removes members; returns how many were there.
     function srem(string key, string ...members): int {
-        return this->call(concat(["SREM", key], members))->asInt();
+        return this->call(concat(["SREM", key], members))->int();
     }
 
     // Every member, in no particular order.
     function smembers(string key): string[] {
-        return this->call(["SMEMBERS", key])->asStrings();
+        return this->call(["SMEMBERS", key])->strings();
     }
 
     function sismember(string key, string member): bool {
-        return this->call(["SISMEMBER", key, member])->asBool();
+        return this->call(["SISMEMBER", key, member])->bool();
     }
 
     function scard(string key): int {
-        return this->call(["SCARD", key])->asInt();
+        return this->call(["SCARD", key])->int();
     }
 
     // Removes and returns a random member; null when the set is empty.
     function spop(string key): string {
-        return this->call(["SPOP", key])->asString();
+        return this->call(["SPOP", key])->string();
     }
 
     function sinter(string ...keys): string[] {
-        return this->call(concat(["SINTER"], keys))->asStrings();
+        return this->call(concat(["SINTER"], keys))->strings();
     }
 
     function sunion(string ...keys): string[] {
-        return this->call(concat(["SUNION"], keys))->asStrings();
+        return this->call(concat(["SUNION"], keys))->strings();
     }
 
     // The members of the first set that aren't in the others.
     function sdiff(string ...keys): string[] {
-        return this->call(concat(["SDIFF"], keys))->asStrings();
+        return this->call(concat(["SDIFF"], keys))->strings();
     }
 
     // --- Sorted sets
@@ -798,7 +798,7 @@ abstract class Commands {
     // Adds `member` with `score`, or changes its score; returns whether
     // it's new.
     function zadd(string key, double score, string member): bool {
-        return this->call(["ZADD", key, format_double(score), member])->asInt() == 1;
+        return this->call(["ZADD", key, format_double(score), member])->int() == 1;
     }
 
     // Adds several members with their scores; returns how many are new.
@@ -807,51 +807,51 @@ abstract class Commands {
         foreach (members as member => score) {
             array_push(args, format_double(score), member);
         }
-        return this->call(args)->asInt();
+        return this->call(args)->int();
     }
 
     // `member`'s score, or null when it isn't in the set.
     function zscore(string key, string member): ?double {
-        return this->call(["ZSCORE", key, member])->asDoubleOrNull();
+        return this->call(["ZSCORE", key, member])->doubleOrNull();
     }
 
     // Adds `increment` to `member`'s score, and returns the new score.
     function zincrBy(string key, double increment, string member): double {
-        return this->call(["ZINCRBY", key, format_double(increment), member])->asDouble();
+        return this->call(["ZINCRBY", key, format_double(increment), member])->double();
     }
 
     function zrem(string key, string ...members): int {
-        return this->call(concat(["ZREM", key], members))->asInt();
+        return this->call(concat(["ZREM", key], members))->int();
     }
 
     function zcard(string key): int {
-        return this->call(["ZCARD", key])->asInt();
+        return this->call(["ZCARD", key])->int();
     }
 
     // How many members score between `min` and `max`, inclusive; "-inf"
     // and "+inf" are the ends, and "(5" excludes 5.
     function zcount(string key, string min, string max): int {
-        return this->call(["ZCOUNT", key, min, max])->asInt();
+        return this->call(["ZCOUNT", key, min, max])->int();
     }
 
     // `member`'s position from the lowest score (0 first), or null.
     function zrank(string key, string member): ?int {
-        return this->call(["ZRANK", key, member])->asIntOrNull();
+        return this->call(["ZRANK", key, member])->intOrNull();
     }
 
     // `member`'s position from the highest score, or null.
     function zrevrank(string key, string member): ?int {
-        return this->call(["ZREVRANK", key, member])->asIntOrNull();
+        return this->call(["ZREVRANK", key, member])->intOrNull();
     }
 
     // The members from position `start` to `stop`, lowest score first.
     function zrange(string key, int start, int stop): string[] {
-        return this->call(["ZRANGE", key, to_string(start), to_string(stop)])->asStrings();
+        return this->call(["ZRANGE", key, to_string(start), to_string(stop)])->strings();
     }
 
     // The members from position `start` to `stop`, highest score first.
     function zrevrange(string key, int start, int stop): string[] {
-        return this->call(["ZREVRANGE", key, to_string(start), to_string(stop)])->asStrings();
+        return this->call(["ZREVRANGE", key, to_string(start), to_string(stop)])->strings();
     }
 
     // zrange() with each member's score, in order.
@@ -871,15 +871,15 @@ abstract class Commands {
         if (offset != 0 || count >= 0) {
             array_push(args, "LIMIT", to_string(offset), to_string(count));
         }
-        return this->call(args)->asStrings();
+        return this->call(args)->strings();
     }
 
     private static function scores(Reply reply): map[string, double] {
-        Reply[] items = reply->asArray();
+        Reply[] items = reply->array();
         map[string, double] members = {};
         int index = 0;
         while (index + 1 < len(items)) {
-            members[items[index]->asString()] = items[index + 1]->asDouble();
+            members[items[index]->string()] = items[index + 1]->double();
             index += 2;
         }
         return members;
@@ -893,12 +893,12 @@ abstract class Commands {
     // connection is busy while it waits, so on a Redis client each waiting
     // call holds one of the pool's connections.
     function blpop(double timeout, string ...keys): string[] {
-        return this->blocking(timeout, concat(["BLPOP"], keys))->asStrings();
+        return this->blocking(timeout, concat(["BLPOP"], keys))->strings();
     }
 
     // blpop() from the end of the list.
     function brpop(double timeout, string ...keys): string[] {
-        return this->blocking(timeout, concat(["BRPOP"], keys))->asStrings();
+        return this->blocking(timeout, concat(["BRPOP"], keys))->strings();
     }
 
     private function blocking(double timeout, string[] command): Reply {
@@ -921,7 +921,7 @@ abstract class Commands {
 
     // Sends `message` to `channel`; returns how many subscribers got it.
     function publish(string channel, string message): int {
-        return this->call(["PUBLISH", channel, message])->asInt();
+        return this->call(["PUBLISH", channel, message])->int();
     }
 
     // --- Scripts
@@ -939,7 +939,7 @@ abstract class Commands {
 
     // Loads a script into the server's script cache, and returns its SHA1.
     function scriptLoad(string script): string {
-        return this->call(["SCRIPT", "LOAD", script])->asString();
+        return this->call(["SCRIPT", "LOAD", script])->string();
     }
 }
 
@@ -1083,7 +1083,7 @@ final class Redis extends Commands {
     //   Reply visits = pipe->command("INCR", "visits");
     //   pipe->command("EXPIRE", "visits", "3600");
     //   pipe->exec();
-    //   print(visits->asInt());
+    //   print(visits->int());
     function pipeline(): Pipeline {
         return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), false);
     }
@@ -1339,7 +1339,7 @@ final class Pipeline {
             }
             return null;
         }
-        foreach (result->asArray() as index => reply) {
+        foreach (result->array() as index => reply) {
             this->queued[index]->__fill(reply);
         }
         return this->queued;
@@ -1423,23 +1423,23 @@ final class Subscription implements Iterator<Message> {
         if (reply->isError()) {
             throw reply->__exception();
         }
-        Reply[] items = reply->asArray();
-        string kind = items[0]->asString();
+        Reply[] items = reply->array();
+        string kind = items[0]->string();
         if (kind == "message") {
-            array_push(this->pending, new Message(items[1]->asString(), null, items[2]));
+            array_push(this->pending, new Message(items[1]->string(), null, items[2]));
         } else if (kind == "pmessage") {
-            array_push(this->pending, new Message(items[2]->asString(), items[1]->asString(), items[3]));
+            array_push(this->pending, new Message(items[2]->string(), items[1]->string(), items[3]));
         } else if (kind == "subscribe") {
-            this->channels[items[1]->asString()] = true;
+            this->channels[items[1]->string()] = true;
         } else if (kind == "unsubscribe") {
-            string channel = items[1]->asString();
+            string channel = items[1]->string();
             if (channel != null) {
                 unset(this->channels[channel]);
             }
         } else if (kind == "psubscribe") {
-            this->patterns[items[1]->asString()] = true;
+            this->patterns[items[1]->string()] = true;
         } else if (kind == "punsubscribe") {
-            string pattern = items[1]->asString();
+            string pattern = items[1]->string();
             if (pattern != null) {
                 unset(this->patterns[pattern]);
             }
@@ -1535,9 +1535,9 @@ final class KeyScan implements Iterator<string> {
             if (this->type != null) {
                 array_push(args, "TYPE", this->type);
             }
-            Reply[] reply = this->client->command(...args)->asArray();
-            this->cursor = reply[0]->asString();
-            this->batch = reply[1]->asStrings();
+            Reply[] reply = this->client->command(...args)->array();
+            this->cursor = reply[0]->string();
+            this->batch = reply[1]->strings();
             this->index = 0;
         }
         return true;

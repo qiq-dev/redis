@@ -71,11 +71,11 @@ You can send any other command with `command`, which returns the raw `Reply`:
 
 ```qiq
 Reply reply = redis->command("OBJECT", "ENCODING", "greeting");
-print(reply->asString());               // embstr
+print(reply->string());                 // embstr
 print(reply);                           // "embstr", as redis-cli shows it
 ```
 
-To read a `Reply`, use the method for the type you expect: `asString()`, `asInt()`, `asIntOrNull()`, `asDouble()`, `asDoubleOrNull()`, `asBool()`, `asBytes()`, `asArray()`, `asStrings()`, or `asMap()` (for name/value replies such as `HGETALL` and `CONFIG GET`). A reply that can't be read that way throws `RedisException`. `type()` gives its `ReplyType`, and `isNull()` and `isError()` check for those two cases.
+To read a `Reply`, use the method for the type you expect: `string()`, `int()`, `intOrNull()`, `double()`, `doubleOrNull()`, `bool()`, `bytes()`, `array()`, `strings()`, or `map()` (for name/value replies such as `HGETALL` and `CONFIG GET`). A reply that can't be read that way throws `RedisException`. `type()` gives its `ReplyType`, and `isNull()` and `isError()` check for those two cases.
 
 ### Binary values
 
@@ -112,7 +112,7 @@ Pipeline pipe = redis->pipeline();
 Reply visits = pipe->command("INCR", "visits");
 pipe->command("EXPIRE", "visits", "3600");
 pipe->exec();
-print(visits->asInt());
+print(visits->int());
 ```
 
 An error reply in a pipeline doesn't throw. Check `isError()`, or read the reply, which throws at that point.

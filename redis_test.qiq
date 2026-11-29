@@ -77,29 +77,29 @@ function test_parses_urls(Test t): void {
 
 function test_reply_conversions(Test t): void {
     Reply number = new Reply(ReplyType::Integer, number: 42);
-    t->equal(number->asInt(), 42);
-    t->equal(number->asString(), "42");
-    t->isTrue(number->asBool());
+    t->equal(number->int(), 42);
+    t->equal(number->string(), "42");
+    t->isTrue(number->bool());
     Reply text = new Reply(ReplyType::Bulk, data: string_to_bytes("3.5"));
-    t->near(text->asDouble(), 3.5);
-    t->throws(fn() => text->asInt(), "RedisException");
+    t->near(text->double(), 3.5);
+    t->throws(fn() => text->int(), "RedisException");
     Reply nil = new Reply(ReplyType::Nil);
     t->isTrue(nil->isNull());
-    t->equal(nil->asString(), null);
-    t->equal(nil->asIntOrNull(), null);
-    t->throws(fn() => nil->asInt(), "RedisException");
+    t->equal(nil->string(), null);
+    t->equal(nil->intOrNull(), null);
+    t->throws(fn() => nil->int(), "RedisException");
     byte[] raw = [0, 255];
     Reply binary = new Reply(ReplyType::Bulk, data: raw);
-    t->throws(fn() => binary->asString(), "RedisException");
-    t->equal(binary->asBytes(), raw);
+    t->throws(fn() => binary->string(), "RedisException");
+    t->equal(binary->bytes(), raw);
     Reply list = new Reply(ReplyType::Array, items: [text, nil, number]);
-    t->equal(list->asStrings(), ["3.5", null, "42"]);
+    t->equal(list->strings(), ["3.5", null, "42"]);
     t->equal(to_string(list), "[\"3.5\", (nil), (integer) 42]");
-    t->throws(fn() => list->asString(), "RedisException");
+    t->throws(fn() => list->string(), "RedisException");
     Reply error = new Reply(ReplyType::Error, "WRONGTYPE Operation against a key holding the wrong kind of value");
     t->isTrue(error->isError());
     try {
-        error->asString();
+        error->string();
         t->fail("expected RedisException");
     } catch (RedisException e) {
         t->equal(e->kind(), "WRONGTYPE");
@@ -185,7 +185,7 @@ class RedisTest {
         t->equal(r->strlen("qiqtest:bin"), 7);
         t->throws(fn() => r->get("qiqtest:bin"), "RedisException");
         Reply echoed = r->commandBytes(string_to_bytes("ECHO"), data);
-        t->equal(echoed->asBytes(), data);
+        t->equal(echoed->bytes(), data);
         t->equal(r->getBytes("qiqtest:none"), null);
     }
 
@@ -341,10 +341,10 @@ class RedisTest {
         t->equal(r->command("STRLEN", "qiqtest:g")->type(), ReplyType::Integer);
         Reply reply = r->command("OBJECT", "ENCODING", "qiqtest:g");
         t->equal(reply->type(), ReplyType::Bulk);
-        t->isTrue(reply->asString() != "");
+        t->isTrue(reply->string() != "");
         t->equal(r->command("GET", "qiqtest:none")->type(), ReplyType::Nil);
         Reply config = r->command("CONFIG", "GET", "maxmemory");
-        t->isTrue(map_key_exists("maxmemory", config->asMap()));
+        t->isTrue(map_key_exists("maxmemory", config->map()));
         t->isTrue(r->dbSize() > 0);
         t->isTrue(str_contains(r->info("server"), "redis_version"));
     }
@@ -357,15 +357,15 @@ class RedisTest {
         Reply wrong = pipe->command("LPUSH", "qiqtest:p", "x");
         Reply get = pipe->command("GET", "qiqtest:p");
         t->equal(pipe->size(), 4);
-        t->throws(fn() => incr->asInt(), "RedisException");
+        t->throws(fn() => incr->int(), "RedisException");
         Reply[] replies = pipe->exec();
         t->equal(len(replies), 4);
-        t->isTrue(set->asBool());
-        t->equal(incr->asInt(), 2);
+        t->isTrue(set->bool());
+        t->equal(incr->int(), 2);
         t->isTrue(wrong->isError());
         t->isTrue(str_starts_with(wrong->error(), "WRONGTYPE"));
-        t->equal(get->asString(), "2");
-        t->equal(replies[3]->asString(), "2");
+        t->equal(get->string(), "2");
+        t->equal(replies[3]->string(), "2");
         t->throws(fn() => pipe->exec(), "RedisException");
         t->equal(len(r->pipeline()->exec()), 0);
     }
@@ -377,7 +377,7 @@ class RedisTest {
             pipe->command("RPUSH", "qiqtest:big-list", to_string(n));
         }
         Reply[] replies = pipe->exec();
-        t->equal(replies[1999]->asInt(), 2000);
+        t->equal(replies[1999]->int(), 2000);
         string big = str_repeat("ab€", 100000);
         r->set("qiqtest:big", big);
         t->equal(r->get("qiqtest:big"), big);
@@ -391,8 +391,8 @@ class RedisTest {
         Reply second = tx->command("INCRBY", "qiqtest:tx", "5");
         Reply[] replies = tx->exec();
         t->equal(len(replies), 2);
-        t->equal(first->asInt(), 1);
-        t->equal(second->asInt(), 6);
+        t->equal(first->int(), 1);
+        t->equal(second->int(), 6);
 
         // An error while running doesn't stop the rest.
         Pipeline mixed = r->multi();
@@ -400,7 +400,7 @@ class RedisTest {
         Reply good = mixed->command("INCR", "qiqtest:tx");
         mixed->exec();
         t->isTrue(bad->isError());
-        t->equal(good->asInt(), 7);
+        t->equal(good->int(), 7);
 
         // A command Redis refuses to queue discards the whole transaction.
         Pipeline refused = r->multi();
@@ -427,7 +427,7 @@ class RedisTest {
             Pipeline tx = c->multi();
             Reply set = tx->command("SET", "qiqtest:balance", to_string(balance + 10));
             t->equal(tx->exec(), null);
-            t->throws(fn() => set->asString(), "RedisException");
+            t->throws(fn() => set->string(), "RedisException");
             t->equal(r->get("qiqtest:balance"), "50");
 
             // Without interference it runs.
@@ -611,11 +611,11 @@ class RedisTest {
     public function test_scripts(Test t): void {
         Redis r = this->need(t);
         string script = "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('INCRBY', KEYS[1], ARGV[2])";
-        t->equal(r->eval(script, ["qiqtest:lua"], ["10", "5"])->asInt(), 15);
+        t->equal(r->eval(script, ["qiqtest:lua"], ["10", "5"])->int(), 15);
         string sha = r->scriptLoad(script);
         t->equal(len(sha), 40);
-        t->equal(r->evalSha(sha, ["qiqtest:lua"], ["1", "1"])->asInt(), 2);
-        t->equal(r->eval("return {1, 'two', false}")->asStrings(), ["1", "two", null]);
+        t->equal(r->evalSha(sha, ["qiqtest:lua"], ["1", "1"])->int(), 2);
+        t->equal(r->eval("return {1, 'two', false}")->strings(), ["1", "two", null]);
         try {
             r->evalSha("0000000000000000000000000000000000000000");
             t->fail("expected RedisException");
