@@ -382,371 +382,7 @@ final class Message {
 }
 
 // ---------------------------------------------------------------------------
-// The protocol
-
-// A number as Redis reads one, exactly: the shortest of %.15g and %.17g that
-// gives back the same double, and +inf or -inf.
-private function format_double(double value): string {
-    if (value == 1.0 / 0.0) {
-        return "+inf";
-    }
-    if (value == -1.0 / 0.0) {
-        return "-inf";
-    }
-    string short = sprintf("%.15g", value);
-    if (to_double(short) == value) {
-        return short;
-    }
-    return sprintf("%.17g", value);
-}
-
-// `first` followed by `rest`, in a new array.
-private function concat(string[] first, string[] rest): string[] {
-    string[] all = [];
-    foreach (first as item) {
-        array_push(all, item);
-    }
-    foreach (rest as item) {
-        array_push(all, item);
-    }
-    return all;
-}
-
-// Commands encoded for the wire (RESP2: an array of bulk strings each), to
-// send in a single write. It stays text until a command with byte[]
-// arguments is added, and then becomes bytes.
-private final class Buffer {
-    private string[] parts = [];
-    private byte[] binary = null;
-    private int commands = 0;
-
-    function add(string[] args): void {
-        string[] pieces = ["*", to_string(len(args)), "\r\n"];
-        foreach (args as arg) {
-            if (arg == null) {
-                throw new InvalidArgumentException("redis: a command's arguments can't be null");
-            }
-            array_push(pieces, "$", to_string(len(string_to_bytes(arg))), "\r\n", arg, "\r\n");
-        }
-        string encoded = implode("", pieces);
-        if (this->binary != null) {
-            this->append(string_to_bytes(encoded));
-        } else {
-            array_push(this->parts, encoded);
-        }
-        this->commands++;
-    }
-
-    function addBytes(byte[][] args): void {
-        if (this->binary == null) {
-            this->binary = string_to_bytes(implode("", this->parts));
-            this->parts = [];
-        }
-        this->append(string_to_bytes("*" + to_string(len(args)) + "\r\n"));
-        foreach (args as arg) {
-            if (arg == null) {
-                throw new InvalidArgumentException("redis: a command's arguments can't be null");
-            }
-            this->append(string_to_bytes("$" + to_string(len(arg)) + "\r\n"));
-            this->append(arg);
-            this->append(string_to_bytes("\r\n"));
-        }
-        this->commands++;
-    }
-
-    private function append(byte[] more): void {
-        array_splice(this->binary, len(this->binary), 0, more);
-    }
-
-    // How many commands it holds.
-    function count(): int {
-        return this->commands;
-    }
-
-    function writeTo(Socket socket): void {
-        if (this->binary != null) {
-            socket->writeBytes(this->binary);
-        } else {
-            socket->write(implode("", this->parts));
-        }
-    }
-
-    // The encoded commands, for tests.
-    function text(): string {
-        if (this->binary != null) {
-            return bytes_to_string(this->binary);
-        }
-        return implode("", this->parts);
-    }
-}
-
-// Where and how to connect, from the URL given to Redis::connect.
-private final class Options {
-    public string host = "localhost";
-    public int port = 6379;
-    public bool tls = false;
-    public string user = null;
-    public string password = null;
-    public int db = 0;
-    public int timeout = 30;
-    public int poolSize = 10;
-}
-
-// redis://[[user]:password@]host[:port][/db], or rediss:// for TLS.
-private function parse_options(string url, int poolSize, int timeout): Options {
-    Url parsed = Url::parse(url);
-    Options options = new Options();
-    string scheme = parsed->scheme();
-    if (scheme == "rediss") {
-        options->tls = true;
-    } else if (scheme != "redis") {
-        throw new InvalidArgumentException(f"redis: \"{url}\" isn't a redis:// or rediss:// URL");
-    }
-    if (parsed->host() != null && parsed->host() != "") {
-        options->host = parsed->host();
-    }
-    if (parsed->port() != 0) {
-        options->port = parsed->port();
-    }
-    if (parsed->password() != null) {
-        options->password = parsed->password();
-        if (parsed->user() != null && parsed->user() != "") {
-            options->user = parsed->user();
-        }
-    }
-    string path = trim(parsed->path(), "/");
-    if (path != "") {
-        try {
-            options->db = to_int(path);
-        } catch (InvalidArgumentException e) {
-            throw new InvalidArgumentException(f"redis: the database in \"{url}\" isn't a number: \"{path}\"");
-        }
-    }
-    if (poolSize < 1) {
-        throw new InvalidArgumentException("redis: poolSize must be at least 1");
-    }
-    if (timeout < 1) {
-        throw new InvalidArgumentException("redis: timeout must be at least 1 second");
-    }
-    options->poolSize = poolSize;
-    options->timeout = timeout;
-    return options;
-}
-
-// One connection to the server, ready for commands (authenticated, with
-// its database selected).
-private final class Wire {
-    // The longest a socket can wait, in seconds (about 23 days): "forever".
-    const int FOREVER = 2000000;
-
-    private Socket socket;
-    // How long each read and write waits, unless a command says otherwise.
-    private int timeout;
-
-    private function __construct(Socket socket, int timeout) {
-        this->socket = socket;
-        this->timeout = timeout;
-    }
-
-    // Connects; each read and write waits at most options->timeout seconds.
-    static function open(Options options): Wire {
-        Wire wire = new Wire(Socket::connect(options->host, options->port, options->tls, options->timeout), options->timeout);
-        try {
-            if (options->password != null) {
-                if (options->user != null) {
-                    wire->expectOk(["AUTH", options->user, options->password]);
-                } else {
-                    wire->expectOk(["AUTH", options->password]);
-                }
-            }
-            if (options->db != 0) {
-                wire->expectOk(["SELECT", to_string(options->db)]);
-            }
-        } catch (Exception e) {
-            wire->close();
-            throw e;
-        }
-        return wire;
-    }
-
-    private function expectOk(string[] args): void {
-        Buffer buffer = new Buffer();
-        buffer->add(args);
-        Reply reply = this->exchange(buffer)[0];
-        if (reply->isError()) {
-            throw reply->__exception();
-        }
-    }
-
-    function send(Buffer buffer): void {
-        buffer->writeTo(this->socket);
-    }
-
-    // Sends the buffer's commands and reads a reply for each. `wait` is how
-    // many seconds the server may hold a reply back, as a blocking command
-    // does (BLPOP), on top of the usual timeout; negative for no limit.
-    function exchange(Buffer buffer, int wait = 0): Reply[] {
-        if (wait != 0) {
-            this->socket->setTimeout(wait < 0 ? Wire::FOREVER : this->timeout + wait);
-        }
-        try {
-            buffer->writeTo(this->socket);
-            Reply[] replies = new Reply[buffer->count()];
-            foreach (range(buffer->count()) as index) {
-                replies[index] = this->read();
-            }
-            return replies;
-        } finally {
-            if (wait != 0) {
-                this->socket->setTimeout(this->timeout);
-            }
-        }
-    }
-
-    // The next reply.
-    function read(): Reply {
-        return this->parse(this->socket->readLine());
-    }
-
-    // The next reply, waiting at most `seconds` for it to start (with no
-    // limit when it's 0), or null when none starts in time. Only the wait
-    // for its first line has that limit; the rest is read as read() reads.
-    // A timeout that falls inside the first line, which arrives at once in
-    // practice (it's a few bytes at the start of the server's write), would
-    // lose what it read of it.
-    function readWithin(int seconds): Reply {
-        this->socket->setTimeout(seconds == 0 ? Wire::FOREVER : seconds);
-        string line = null;
-        try {
-            line = this->socket->readLine();
-        } catch (NetworkException e) {
-            if (str_starts_with(e->getMessage(), "timed out")) {
-                return null;
-            }
-            throw e;
-        } finally {
-            this->socket->setTimeout(this->timeout);
-        }
-        return this->parse(line);
-    }
-
-    // The reply that starts with `line`.
-    private function parse(string line): Reply {
-        if (line == null) {
-            throw new NetworkException("redis: the server closed the connection");
-        }
-        string head = substr(line, 0, 1);
-        string rest = substr(line, 1);
-        if (head == "$") {
-            int length = this->length(rest, line);
-            if (length < 0) {
-                return new Reply(ReplyType::Nil);
-            }
-            byte[] data = [];
-            if (length > 0) {
-                data = this->socket->readExactly(length);
-            }
-            this->socket->readExactly(2);
-            return new Reply(ReplyType::Bulk, data: data);
-        }
-        if (head == "+") {
-            return new Reply(ReplyType::Status, rest);
-        }
-        if (head == ":") {
-            return new Reply(ReplyType::Integer, number: this->length(rest, line));
-        }
-        if (head == "*") {
-            int count = this->length(rest, line);
-            if (count < 0) {
-                return new Reply(ReplyType::Nil);
-            }
-            Reply[] items = new Reply[count];
-            foreach (range(count) as index) {
-                items[index] = this->read();
-            }
-            return new Reply(ReplyType::Array, items: items);
-        }
-        if (head == "-") {
-            return new Reply(ReplyType::Error, rest);
-        }
-        throw new NetworkException(f"redis: unexpected reply from the server: \"{line}\"");
-    }
-
-    private function length(string digits, string line): int {
-        try {
-            return to_int(digits);
-        } catch (InvalidArgumentException e) {
-            throw new NetworkException(f"redis: unexpected reply from the server: \"{line}\"");
-        }
-    }
-
-    function close(): void {
-        this->socket->close();
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Commands
-
-// The keys of a scan(), for foreach. It runs SCAN as it goes, a batch at a
-// time.
-final class KeyScan implements Iterator<string> {
-    private function(string[]): Reply run;
-    private string pattern;
-    private int count;
-    private string type;
-    private string cursor = "0";
-    private bool started = false;
-    private string[] batch = [];
-    private int index = 0;
-
-    function __construct(function(string[]): Reply run, string pattern, int count, string type) {
-        this->run = run;
-        this->pattern = pattern;
-        this->count = count;
-        this->type = type;
-    }
-
-    function hasNext(): bool {
-        while (this->index >= len(this->batch)) {
-            if (this->started && this->cursor == "0") {
-                return false;
-            }
-            this->started = true;
-            string[] args = ["SCAN", this->cursor, "MATCH", this->pattern];
-            if (this->count > 0) {
-                array_push(args, "COUNT", to_string(this->count));
-            }
-            if (this->type != null) {
-                array_push(args, "TYPE", this->type);
-            }
-            function(string[]): Reply run = this->run;
-            Reply[] reply = run(args)->asArray();
-            this->cursor = reply[0]->asString();
-            this->batch = reply[1]->asStrings();
-            this->index = 0;
-        }
-        return true;
-    }
-
-    function next(): string {
-        if (!this->hasNext()) {
-            throw new OutOfRangeException("redis: the scan has no more keys");
-        }
-        string key = this->batch[this->index];
-        this->index++;
-        return key;
-    }
-
-    // Every remaining key, in an array.
-    function toArray(): string[] {
-        string[] keys = [];
-        while (this->hasNext()) {
-            array_push(keys, this->next());
-        }
-        return keys;
-    }
-}
 
 // The commands that Redis (a pool) and Connection (one connection) share.
 abstract class Commands {
@@ -994,7 +630,7 @@ abstract class Commands {
     // only keys of that type ("hash"). As with SCAN, a key may come twice,
     // and one added or removed meanwhile may or may not come.
     function scan(string pattern = "*", int count = 0, string type = null): KeyScan {
-        return new KeyScan(fn(string[] args) => this->call(args), pattern, count, type);
+        return new KeyScan(this, pattern, count, type);
     }
 
     // --- Hashes
@@ -1307,6 +943,302 @@ abstract class Commands {
     }
 }
 
+// A client: a pool of connections to one Redis server, which tasks share.
+// Each command takes a connection that isn't in use, opening one if fewer
+// than `poolSize` are open, or waits for one to be free.
+final class Redis extends Commands {
+    private Options options;
+    private Wire[] idle = [];
+    private int open = 0;
+    // A channel for each task waiting for a connection, in the order they
+    // came; a waiter is sent a connection, or null to open one itself.
+    private Channel<Wire>[] waiters = [];
+    private bool closed = false;
+
+    private function __construct(Options options) {
+        this->options = options;
+    }
+
+    // Connects to the server at `url`:
+    //
+    //   redis://localhost:6379           the default
+    //   redis://:password@host:6379/2    with a password, database 2
+    //   redis://user:password@host       with an ACL user
+    //   rediss://host:6380               over TLS
+    //
+    // `poolSize` is the most connections it keeps open at once, and every
+    // connect, read, and write waits at most `timeout` seconds. It connects
+    // straight away, so a wrong address or password throws here.
+    static function connect(string url = "redis://localhost:6379", int poolSize = 10, int timeout = 30): Redis {
+        Redis client = new Redis(parse_options(url, poolSize, timeout));
+        client->release(client->acquire());
+        return client;
+    }
+
+    protected function exchange(Buffer buffer, int wait = 0): Reply[] {
+        Wire wire = this->acquire();
+        Reply[] replies = null;
+        try {
+            replies = wire->exchange(buffer, wait);
+        } catch (Exception e) {
+            this->discard(wire);
+            throw e;
+        }
+        this->release(wire);
+        return replies;
+    }
+
+    private function acquire(): Wire {
+        if (this->closed) {
+            throw new RedisException("redis: the client is closed");
+        }
+        if (len(this->idle) > 0) {
+            return array_pop(this->idle);
+        }
+        if (this->open < this->options->poolSize) {
+            return this->dial();
+        }
+        Channel<Wire> turn = new Channel<Wire>(1);
+        array_push(this->waiters, turn);
+        Wire wire = null;
+        try {
+            wire = turn->receive();
+        } catch (Exception e) {
+            // Cancelled, or the client was closed: give back what this task
+            // may have been sent meanwhile.
+            int at = array_search(turn, this->waiters);
+            if (at >= 0) {
+                array_splice(this->waiters, at, 1);
+            } else if (turn->size() > 0) {
+                Wire handed = turn->receive();
+                if (handed != null) {
+                    this->release(handed);
+                } else {
+                    this->passSlot();
+                }
+            }
+            if (this->closed) {
+                throw new RedisException("redis: the client is closed");
+            }
+            throw e;
+        }
+        if (wire == null) {
+            return this->dial();
+        }
+        return wire;
+    }
+
+    private function dial(): Wire {
+        this->open++;
+        try {
+            return Wire::open(this->options);
+        } catch (Exception e) {
+            this->open--;
+            this->passSlot();
+            throw e;
+        }
+    }
+
+    // A connection closed, so one more may open: let the first waiter do it.
+    private function passSlot(): void {
+        if (len(this->waiters) > 0 && !this->closed) {
+            Channel<Wire> turn = array_shift(this->waiters);
+            turn->send(null);
+        }
+    }
+
+    // Gives back a connection that's done with its command.
+    private function release(Wire wire): void {
+        if (this->closed) {
+            wire->close();
+            this->open--;
+            return;
+        }
+        if (len(this->waiters) > 0) {
+            Channel<Wire> turn = array_shift(this->waiters);
+            turn->send(wire);
+            return;
+        }
+        array_push(this->idle, wire);
+    }
+
+    // Closes a connection that failed: what it would read next is unknown.
+    private function discard(Wire wire): void {
+        try {
+            wire->close();
+        } catch (Exception e) {
+        }
+        this->open--;
+        this->passSlot();
+    }
+
+    // How many connections are open, and how many of them are idle.
+    function poolStats(): (int, int) {
+        return (this->open, len(this->idle));
+    }
+
+    // Queues commands to send together, in one write, and read together:
+    //
+    //   Pipeline pipe = redis->pipeline();
+    //   Reply visits = pipe->command("INCR", "visits");
+    //   pipe->command("EXPIRE", "visits", "3600");
+    //   pipe->exec();
+    //   print(visits->asInt());
+    function pipeline(): Pipeline {
+        return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), false);
+    }
+
+    // A pipeline that runs as a transaction (MULTI ... EXEC): its commands
+    // run together, with no other client's in between.
+    function multi(): Pipeline {
+        return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), true);
+    }
+
+    // A connection of the pool for this task alone, for commands that
+    // change the connection's state, such as WATCH. Call close() to give it
+    // back to the pool.
+    function connection(): Connection {
+        return new Connection(this, this->acquire());
+    }
+
+    // For Connection::close: takes back a connection that connection()
+    // gave out, closing it when it `failed`.
+    function __giveBack(Wire wire, bool failed): void {
+        if (failed) {
+            this->discard(wire);
+        } else {
+            this->release(wire);
+        }
+    }
+
+    // --- Pub/sub
+
+    // Listens to channels, on a connection of its own:
+    //
+    //   Subscription news = redis->subscribe("news");
+    //   foreach (news as message) {
+    //       print(message->channel, message->payload());
+    //   }
+    function subscribe(string ...channels): Subscription {
+        Subscription subscription = new Subscription(Wire::open(this->options));
+        if (len(channels) > 0) {
+            subscription->subscribe(...channels);
+        }
+        return subscription;
+    }
+
+    // Listens to the channels whose names match the patterns ("news.*").
+    function psubscribe(string ...patterns): Subscription {
+        Subscription subscription = new Subscription(Wire::open(this->options));
+        subscription->psubscribe(...patterns);
+        return subscription;
+    }
+
+    // Closes the pool's connections: the idle ones now, and the others when
+    // their commands finish. Commands after this throw RedisException.
+    function close(): void {
+        if (this->closed) {
+            return;
+        }
+        this->closed = true;
+        foreach (this->idle as wire) {
+            try {
+                wire->close();
+            } catch (Exception e) {
+            }
+        }
+        this->open -= len(this->idle);
+        this->idle = [];
+        foreach (this->waiters as turn) {
+            turn->close();
+        }
+        this->waiters = [];
+    }
+}
+
+// One connection taken from a client's pool with Redis::connection(), for
+// one task's use, until close() gives it back. Use it for commands that
+// change the connection's state, such as WATCH:
+//
+//   Connection c = redis->connection();
+//   try {
+//       c->watch("balance");
+//       int balance = to_int(c->get("balance") ?? "0");
+//       Pipeline tx = c->multi();
+//       tx->command("SET", "balance", to_string(balance + 10));
+//       if (tx->exec() == null) {
+//           // "balance" changed after watch(): try again
+//       }
+//   } finally {
+//       c->close();
+//   }
+final class Connection extends Commands {
+    private Redis client;
+    private Wire wire;
+    private bool broken = false;
+    private bool closed = false;
+    private bool watching = false;
+
+    function __construct(Redis client, Wire wire) {
+        this->client = client;
+        this->wire = wire;
+    }
+
+    protected function exchange(Buffer buffer, int wait = 0): Reply[] {
+        if (this->closed) {
+            throw new RedisException("redis: the connection is closed");
+        }
+        try {
+            return this->wire->exchange(buffer, wait);
+        } catch (Exception e) {
+            this->broken = true;
+            throw e;
+        }
+    }
+
+    // Watches keys for a transaction: multi()'s exec() then returns null,
+    // and runs nothing, if another client changes one of them first.
+    function watch(string ...keys): void {
+        this->call(concat(["WATCH"], keys));
+        this->watching = true;
+    }
+
+    function unwatch(): void {
+        this->call(["UNWATCH"]);
+        this->watching = false;
+    }
+
+    function pipeline(): Pipeline {
+        return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), false);
+    }
+
+    // A transaction on this connection, which watch() applies to.
+    function multi(): Pipeline {
+        return new Pipeline(function(Buffer buffer): Reply[] {
+            Reply[] replies = this->exchange(buffer);
+            this->watching = false;
+            return replies;
+        }, true);
+    }
+
+    // Gives the connection back to the pool (after UNWATCH, if it's
+    // watching keys). Closing it twice does nothing.
+    function close(): void {
+        if (this->closed) {
+            return;
+        }
+        if (this->watching && !this->broken) {
+            try {
+                this->unwatch();
+            } catch (Exception e) {
+                this->broken = true;
+            }
+        }
+        this->closed = true;
+        this->client->__giveBack(this->wire, this->broken);
+    }
+}
+
 // Commands queued to send together, from Redis::pipeline() or multi().
 // Each command() returns its Reply straight away, to read once exec() has
 // run. In a pipeline, an error reply doesn't throw: check isError(), or
@@ -1571,296 +1503,365 @@ final class Subscription implements Iterator<Message> {
     }
 }
 
-// One connection taken from a client's pool with Redis::connection(), for
-// one task's use, until close() gives it back. Use it for commands that
-// change the connection's state, such as WATCH:
-//
-//   Connection c = redis->connection();
-//   try {
-//       c->watch("balance");
-//       int balance = to_int(c->get("balance") ?? "0");
-//       Pipeline tx = c->multi();
-//       tx->command("SET", "balance", to_string(balance + 10));
-//       if (tx->exec() == null) {
-//           // "balance" changed after watch(): try again
-//       }
-//   } finally {
-//       c->close();
-//   }
-final class Connection extends Commands {
-    // Gives the wire back to the pool: with true when it failed.
-    private function(Wire, bool): void giveBack;
-    private Wire wire;
-    private bool broken = false;
-    private bool closed = false;
-    private bool watching = false;
+// The keys of a scan(), for foreach. It runs SCAN as it goes, a batch at a
+// time.
+final class KeyScan implements Iterator<string> {
+    private Commands client;
+    private string pattern;
+    private int count;
+    private string type;
+    private string cursor = "0";
+    private bool started = false;
+    private string[] batch = [];
+    private int index = 0;
 
-    function __construct(Wire wire, function(Wire, bool): void giveBack) {
-        this->wire = wire;
-        this->giveBack = giveBack;
+    function __construct(Commands client, string pattern, int count, string type) {
+        this->client = client;
+        this->pattern = pattern;
+        this->count = count;
+        this->type = type;
     }
 
-    protected function exchange(Buffer buffer, int wait = 0): Reply[] {
-        if (this->closed) {
-            throw new RedisException("redis: the connection is closed");
-        }
-        try {
-            return this->wire->exchange(buffer, wait);
-        } catch (Exception e) {
-            this->broken = true;
-            throw e;
-        }
-    }
-
-    // Watches keys for a transaction: multi()'s exec() then returns null,
-    // and runs nothing, if another client changes one of them first.
-    function watch(string ...keys): void {
-        this->call(concat(["WATCH"], keys));
-        this->watching = true;
-    }
-
-    function unwatch(): void {
-        this->call(["UNWATCH"]);
-        this->watching = false;
-    }
-
-    function pipeline(): Pipeline {
-        return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), false);
-    }
-
-    // A transaction on this connection, which watch() applies to.
-    function multi(): Pipeline {
-        return new Pipeline(function(Buffer buffer): Reply[] {
-            Reply[] replies = this->exchange(buffer);
-            this->watching = false;
-            return replies;
-        }, true);
-    }
-
-    // Gives the connection back to the pool (after UNWATCH, if it's
-    // watching keys). Closing it twice does nothing.
-    function close(): void {
-        if (this->closed) {
-            return;
-        }
-        if (this->watching && !this->broken) {
-            try {
-                this->unwatch();
-            } catch (Exception e) {
-                this->broken = true;
+    function hasNext(): bool {
+        while (this->index >= len(this->batch)) {
+            if (this->started && this->cursor == "0") {
+                return false;
             }
+            this->started = true;
+            string[] args = ["SCAN", this->cursor, "MATCH", this->pattern];
+            if (this->count > 0) {
+                array_push(args, "COUNT", to_string(this->count));
+            }
+            if (this->type != null) {
+                array_push(args, "TYPE", this->type);
+            }
+            Reply[] reply = this->client->command(...args)->asArray();
+            this->cursor = reply[0]->asString();
+            this->batch = reply[1]->asStrings();
+            this->index = 0;
         }
-        this->closed = true;
-        function(Wire, bool): void giveBack = this->giveBack;
-        giveBack(this->wire, this->broken);
+        return true;
+    }
+
+    function next(): string {
+        if (!this->hasNext()) {
+            throw new OutOfRangeException("redis: the scan has no more keys");
+        }
+        string key = this->batch[this->index];
+        this->index++;
+        return key;
+    }
+
+    // Every remaining key, in an array.
+    function toArray(): string[] {
+        string[] keys = [];
+        while (this->hasNext()) {
+            array_push(keys, this->next());
+        }
+        return keys;
     }
 }
 
-// A client: a pool of connections to one Redis server, which tasks share.
-// Each command takes a connection that isn't in use, opening one if fewer
-// than `poolSize` are open, or waits for one to be free.
-final class Redis extends Commands {
-    private Options options;
-    private Wire[] idle = [];
-    private int open = 0;
-    // A channel for each task waiting for a connection, in the order they
-    // came; a waiter is sent a connection, or null to open one itself.
-    private Channel<Wire>[] waiters = [];
-    private bool closed = false;
+// ---------------------------------------------------------------------------
+// The protocol
 
-    private function __construct(Options options) {
-        this->options = options;
+// A number as Redis reads one, exactly: the shortest of %.15g and %.17g that
+// gives back the same double, and +inf or -inf.
+private function format_double(double value): string {
+    if (value == 1.0 / 0.0) {
+        return "+inf";
+    }
+    if (value == -1.0 / 0.0) {
+        return "-inf";
+    }
+    string short = sprintf("%.15g", value);
+    if (to_double(short) == value) {
+        return short;
+    }
+    return sprintf("%.17g", value);
+}
+
+// `first` followed by `rest`, in a new array.
+private function concat(string[] first, string[] rest): string[] {
+    string[] all = [];
+    foreach (first as item) {
+        array_push(all, item);
+    }
+    foreach (rest as item) {
+        array_push(all, item);
+    }
+    return all;
+}
+
+// Commands encoded for the wire (RESP2: an array of bulk strings each), to
+// send in a single write. It stays text until a command with byte[]
+// arguments is added, and then becomes bytes.
+private final class Buffer {
+    private string[] parts = [];
+    private byte[] binary = null;
+    private int commands = 0;
+
+    function add(string[] args): void {
+        string[] pieces = ["*", to_string(len(args)), "\r\n"];
+        foreach (args as arg) {
+            if (arg == null) {
+                throw new InvalidArgumentException("redis: a command's arguments can't be null");
+            }
+            array_push(pieces, "$", to_string(len(string_to_bytes(arg))), "\r\n", arg, "\r\n");
+        }
+        string encoded = implode("", pieces);
+        if (this->binary != null) {
+            this->append(string_to_bytes(encoded));
+        } else {
+            array_push(this->parts, encoded);
+        }
+        this->commands++;
     }
 
-    // Connects to the server at `url`:
-    //
-    //   redis://localhost:6379           the default
-    //   redis://:password@host:6379/2    with a password, database 2
-    //   redis://user:password@host       with an ACL user
-    //   rediss://host:6380               over TLS
-    //
-    // `poolSize` is the most connections it keeps open at once, and every
-    // connect, read, and write waits at most `timeout` seconds. It connects
-    // straight away, so a wrong address or password throws here.
-    static function connect(string url = "redis://localhost:6379", int poolSize = 10, int timeout = 30): Redis {
-        Redis client = new Redis(parse_options(url, poolSize, timeout));
-        client->release(client->acquire());
-        return client;
+    function addBytes(byte[][] args): void {
+        if (this->binary == null) {
+            this->binary = string_to_bytes(implode("", this->parts));
+            this->parts = [];
+        }
+        this->append(string_to_bytes("*" + to_string(len(args)) + "\r\n"));
+        foreach (args as arg) {
+            if (arg == null) {
+                throw new InvalidArgumentException("redis: a command's arguments can't be null");
+            }
+            this->append(string_to_bytes("$" + to_string(len(arg)) + "\r\n"));
+            this->append(arg);
+            this->append(string_to_bytes("\r\n"));
+        }
+        this->commands++;
     }
 
-    protected function exchange(Buffer buffer, int wait = 0): Reply[] {
-        Wire wire = this->acquire();
-        Reply[] replies = null;
+    private function append(byte[] more): void {
+        array_splice(this->binary, len(this->binary), 0, more);
+    }
+
+    // How many commands it holds.
+    function count(): int {
+        return this->commands;
+    }
+
+    function writeTo(Socket socket): void {
+        if (this->binary != null) {
+            socket->writeBytes(this->binary);
+        } else {
+            socket->write(implode("", this->parts));
+        }
+    }
+
+    // The encoded commands, for tests.
+    function text(): string {
+        if (this->binary != null) {
+            return bytes_to_string(this->binary);
+        }
+        return implode("", this->parts);
+    }
+}
+
+// Where and how to connect, from the URL given to Redis::connect.
+private final class Options {
+    public string host = "localhost";
+    public int port = 6379;
+    public bool tls = false;
+    public string user = null;
+    public string password = null;
+    public int db = 0;
+    public int timeout = 30;
+    public int poolSize = 10;
+}
+
+// redis://[[user]:password@]host[:port][/db], or rediss:// for TLS.
+private function parse_options(string url, int poolSize, int timeout): Options {
+    Url parsed = Url::parse(url);
+    Options options = new Options();
+    string scheme = parsed->scheme();
+    if (scheme == "rediss") {
+        options->tls = true;
+    } else if (scheme != "redis") {
+        throw new InvalidArgumentException(f"redis: \"{url}\" isn't a redis:// or rediss:// URL");
+    }
+    if (parsed->host() != null && parsed->host() != "") {
+        options->host = parsed->host();
+    }
+    if (parsed->port() != 0) {
+        options->port = parsed->port();
+    }
+    if (parsed->password() != null) {
+        options->password = parsed->password();
+        if (parsed->user() != null && parsed->user() != "") {
+            options->user = parsed->user();
+        }
+    }
+    string path = trim(parsed->path(), "/");
+    if (path != "") {
         try {
-            replies = wire->exchange(buffer, wait);
-        } catch (Exception e) {
-            this->discard(wire);
-            throw e;
+            options->db = to_int(path);
+        } catch (InvalidArgumentException e) {
+            throw new InvalidArgumentException(f"redis: the database in \"{url}\" isn't a number: \"{path}\"");
         }
-        this->release(wire);
-        return replies;
+    }
+    if (poolSize < 1) {
+        throw new InvalidArgumentException("redis: poolSize must be at least 1");
+    }
+    if (timeout < 1) {
+        throw new InvalidArgumentException("redis: timeout must be at least 1 second");
+    }
+    options->poolSize = poolSize;
+    options->timeout = timeout;
+    return options;
+}
+
+// One connection to the server, ready for commands (authenticated, with
+// its database selected).
+private final class Wire {
+    // The longest a socket can wait, in seconds (about 23 days): "forever".
+    const int FOREVER = 2000000;
+
+    private Socket socket;
+    // How long each read and write waits, unless a command says otherwise.
+    private int timeout;
+
+    private function __construct(Socket socket, int timeout) {
+        this->socket = socket;
+        this->timeout = timeout;
     }
 
-    private function acquire(): Wire {
-        if (this->closed) {
-            throw new RedisException("redis: the client is closed");
-        }
-        if (len(this->idle) > 0) {
-            return array_pop(this->idle);
-        }
-        if (this->open < this->options->poolSize) {
-            return this->dial();
-        }
-        Channel<Wire> turn = new Channel<Wire>(1);
-        array_push(this->waiters, turn);
-        Wire wire = null;
+    // Connects; each read and write waits at most options->timeout seconds.
+    static function open(Options options): Wire {
+        Wire wire = new Wire(Socket::connect(options->host, options->port, options->tls, options->timeout), options->timeout);
         try {
-            wire = turn->receive();
-        } catch (Exception e) {
-            // Cancelled, or the client was closed: give back what this task
-            // may have been sent meanwhile.
-            int at = array_search(turn, this->waiters);
-            if (at >= 0) {
-                array_splice(this->waiters, at, 1);
-            } else if (turn->size() > 0) {
-                Wire handed = turn->receive();
-                if (handed != null) {
-                    this->release(handed);
+            if (options->password != null) {
+                if (options->user != null) {
+                    wire->expectOk(["AUTH", options->user, options->password]);
                 } else {
-                    this->passSlot();
+                    wire->expectOk(["AUTH", options->password]);
                 }
             }
-            if (this->closed) {
-                throw new RedisException("redis: the client is closed");
+            if (options->db != 0) {
+                wire->expectOk(["SELECT", to_string(options->db)]);
             }
+        } catch (Exception e) {
+            wire->close();
             throw e;
-        }
-        if (wire == null) {
-            return this->dial();
         }
         return wire;
     }
 
-    private function dial(): Wire {
-        this->open++;
+    private function expectOk(string[] args): void {
+        Buffer buffer = new Buffer();
+        buffer->add(args);
+        Reply reply = this->exchange(buffer)[0];
+        if (reply->isError()) {
+            throw reply->__exception();
+        }
+    }
+
+    function send(Buffer buffer): void {
+        buffer->writeTo(this->socket);
+    }
+
+    // Sends the buffer's commands and reads a reply for each. `wait` is how
+    // many seconds the server may hold a reply back, as a blocking command
+    // does (BLPOP), on top of the usual timeout; negative for no limit.
+    function exchange(Buffer buffer, int wait = 0): Reply[] {
+        if (wait != 0) {
+            this->socket->setTimeout(wait < 0 ? Wire::FOREVER : this->timeout + wait);
+        }
         try {
-            return Wire::open(this->options);
-        } catch (Exception e) {
-            this->open--;
-            this->passSlot();
+            buffer->writeTo(this->socket);
+            Reply[] replies = new Reply[buffer->count()];
+            foreach (range(buffer->count()) as index) {
+                replies[index] = this->read();
+            }
+            return replies;
+        } finally {
+            if (wait != 0) {
+                this->socket->setTimeout(this->timeout);
+            }
+        }
+    }
+
+    // The next reply.
+    function read(): Reply {
+        return this->parse(this->socket->readLine());
+    }
+
+    // The next reply, waiting at most `seconds` for it to start (with no
+    // limit when it's 0), or null when none starts in time. Only the wait
+    // for its first line has that limit; the rest is read as read() reads.
+    // A timeout that falls inside the first line, which arrives at once in
+    // practice (it's a few bytes at the start of the server's write), would
+    // lose what it read of it.
+    function readWithin(int seconds): Reply {
+        this->socket->setTimeout(seconds == 0 ? Wire::FOREVER : seconds);
+        string line = null;
+        try {
+            line = this->socket->readLine();
+        } catch (NetworkException e) {
+            if (str_starts_with(e->getMessage(), "timed out")) {
+                return null;
+            }
             throw e;
+        } finally {
+            this->socket->setTimeout(this->timeout);
         }
+        return this->parse(line);
     }
 
-    // A connection closed, so one more may open: let the first waiter do it.
-    private function passSlot(): void {
-        if (len(this->waiters) > 0 && !this->closed) {
-            Channel<Wire> turn = array_shift(this->waiters);
-            turn->send(null);
+    // The reply that starts with `line`.
+    private function parse(string line): Reply {
+        if (line == null) {
+            throw new NetworkException("redis: the server closed the connection");
         }
+        string head = substr(line, 0, 1);
+        string rest = substr(line, 1);
+        if (head == "$") {
+            int length = this->length(rest, line);
+            if (length < 0) {
+                return new Reply(ReplyType::Nil);
+            }
+            byte[] data = [];
+            if (length > 0) {
+                data = this->socket->readExactly(length);
+            }
+            this->socket->readExactly(2);
+            return new Reply(ReplyType::Bulk, data: data);
+        }
+        if (head == "+") {
+            return new Reply(ReplyType::Status, rest);
+        }
+        if (head == ":") {
+            return new Reply(ReplyType::Integer, number: this->length(rest, line));
+        }
+        if (head == "*") {
+            int count = this->length(rest, line);
+            if (count < 0) {
+                return new Reply(ReplyType::Nil);
+            }
+            Reply[] items = new Reply[count];
+            foreach (range(count) as index) {
+                items[index] = this->read();
+            }
+            return new Reply(ReplyType::Array, items: items);
+        }
+        if (head == "-") {
+            return new Reply(ReplyType::Error, rest);
+        }
+        throw new NetworkException(f"redis: unexpected reply from the server: \"{line}\"");
     }
 
-    // Gives back a connection that's done with its command.
-    private function release(Wire wire): void {
-        if (this->closed) {
-            wire->close();
-            this->open--;
-            return;
-        }
-        if (len(this->waiters) > 0) {
-            Channel<Wire> turn = array_shift(this->waiters);
-            turn->send(wire);
-            return;
-        }
-        array_push(this->idle, wire);
-    }
-
-    // Closes a connection that failed: what it would read next is unknown.
-    private function discard(Wire wire): void {
+    private function length(string digits, string line): int {
         try {
-            wire->close();
-        } catch (Exception e) {
+            return to_int(digits);
+        } catch (InvalidArgumentException e) {
+            throw new NetworkException(f"redis: unexpected reply from the server: \"{line}\"");
         }
-        this->open--;
-        this->passSlot();
     }
 
-    // How many connections are open, and how many of them are idle.
-    function poolStats(): (int, int) {
-        return (this->open, len(this->idle));
-    }
-
-    // Queues commands to send together, in one write, and read together:
-    //
-    //   Pipeline pipe = redis->pipeline();
-    //   Reply visits = pipe->command("INCR", "visits");
-    //   pipe->command("EXPIRE", "visits", "3600");
-    //   pipe->exec();
-    //   print(visits->asInt());
-    function pipeline(): Pipeline {
-        return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), false);
-    }
-
-    // A pipeline that runs as a transaction (MULTI ... EXEC): its commands
-    // run together, with no other client's in between.
-    function multi(): Pipeline {
-        return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), true);
-    }
-
-    // A connection of the pool for this task alone, for commands that
-    // change the connection's state, such as WATCH. Call close() to give it
-    // back to the pool.
-    function connection(): Connection {
-        return new Connection(this->acquire(), function(Wire wire, bool failed): void {
-            if (failed) {
-                this->discard(wire);
-            } else {
-                this->release(wire);
-            }
-        });
-    }
-
-    // --- Pub/sub
-
-    // Listens to channels, on a connection of its own:
-    //
-    //   Subscription news = redis->subscribe("news");
-    //   foreach (news as message) {
-    //       print(message->channel, message->payload());
-    //   }
-    function subscribe(string ...channels): Subscription {
-        Subscription subscription = new Subscription(Wire::open(this->options));
-        if (len(channels) > 0) {
-            subscription->subscribe(...channels);
-        }
-        return subscription;
-    }
-
-    // Listens to the channels whose names match the patterns ("news.*").
-    function psubscribe(string ...patterns): Subscription {
-        Subscription subscription = new Subscription(Wire::open(this->options));
-        subscription->psubscribe(...patterns);
-        return subscription;
-    }
-
-    // Closes the pool's connections: the idle ones now, and the others when
-    // their commands finish. Commands after this throw RedisException.
     function close(): void {
-        if (this->closed) {
-            return;
-        }
-        this->closed = true;
-        foreach (this->idle as wire) {
-            try {
-                wire->close();
-            } catch (Exception e) {
-            }
-        }
-        this->open -= len(this->idle);
-        this->idle = [];
-        foreach (this->waiters as turn) {
-            turn->close();
-        }
-        this->waiters = [];
+        this->socket->close();
     }
 }

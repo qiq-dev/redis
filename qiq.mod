@@ -1,3 +1,3 @@
 module github.com/qiq-dev/redis
 
-qiq 0.6
+qiq 0.7
