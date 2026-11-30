@@ -467,7 +467,8 @@ abstract class Commands {
     // expire; `nx` sets it only if it doesn't exist and `xx` only if it
     // does; `keepTtl` keeps its current expiry. Returns whether it was set:
     // false only when nx or xx stopped it.
-    function set(string key, string value, int ex = 0, int px = 0, bool nx = false, bool xx = false, bool keepTtl = false): bool {
+    function set(string key, string value, int ex = 0, int px = 0, bool nx = false, bool xx = false,
+        bool keepTtl = false): bool {
         string[] args = ["SET", key, value];
         foreach (self::setOptions(ex, px, nx, xx, keepTtl) as option) {
             array_push(args, option);
@@ -476,7 +477,8 @@ abstract class Commands {
     }
 
     // set() for a binary value.
-    function setBytes(string key, byte[] value, int ex = 0, int px = 0, bool nx = false, bool xx = false, bool keepTtl = false): bool {
+    function setBytes(string key, byte[] value, int ex = 0, int px = 0, bool nx = false, bool xx = false,
+        bool keepTtl = false): bool {
         byte[][] args = [string_to_bytes("SET"), string_to_bytes(key), value];
         foreach (self::setOptions(ex, px, nx, xx, keepTtl) as option) {
             array_push(args, string_to_bytes(option));
@@ -1328,7 +1330,8 @@ final class Pipeline {
                 Reply refused = replies[index + 1];
                 if (refused->isError()) {
                     RedisException cause = refused->__exception();
-                    throw new RedisException(f"redis: the transaction was discarded: command {index + 1} ({this->names[index]}) was refused: {cause->getMessage()}", cause->kind());
+                    throw new RedisException(f"redis: the transaction was discarded: command {index + 1} ({this->names[index]}) was refused: {cause->getMessage()}",
+                        cause->kind());
                 }
             }
             throw result->__exception();
@@ -1731,7 +1734,8 @@ private final class Wire {
 
     // Connects; each read and write waits at most options->timeout seconds.
     static function open(Options options): Wire {
-        Wire wire = new Wire(Socket::connect(options->host, options->port, options->tls, options->timeout), options->timeout);
+        Wire wire = new Wire(Socket::connect(options->host, options->port, options->tls, options->timeout),
+            options->timeout);
         try {
             if (options->password != null) {
                 if (options->user != null) {

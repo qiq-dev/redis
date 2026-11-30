@@ -6,7 +6,8 @@ import Test from "std/testing";
 import getenv from "std/os";
 import spawn, launch, Task, Job, with_timeout, TimeoutException from "std/async";
 import usleep, hrtime from "std/time";
-import Redis, Reply, ReplyType, RedisException, Pipeline, Connection, Subscription, Message, KeyScan, Buffer, format_double, parse_options, Options from "github.com/qiq-dev/redis";
+import Redis, Reply, ReplyType, RedisException, Pipeline, Connection, Subscription, Message, KeyScan, Buffer,
+    format_double, parse_options, Options from "github.com/qiq-dev/redis";
 
 function server_url(): string {
     return getenv("REDIS_URL") ?? "redis://localhost:6379";
