@@ -7,8 +7,8 @@ import Redis from "github.com/qiq-dev/redis";
 
 Redis redis = Redis::connect("redis://localhost:6379");
 redis->set("greeting", "hello", ex: 60);
-print(redis->get("greeting"));          // hello
-print(redis->incr("visits"));           // 1, 2, 3, ...
+println(redis->get("greeting"));          // hello
+println(redis->incr("visits"));           // 1, 2, 3, ...
 ```
 
 ## Install
@@ -71,8 +71,8 @@ You can send any other command with `command`, which returns the raw `Reply`:
 
 ```qiq
 Reply reply = redis->command("OBJECT", "ENCODING", "greeting");
-print(reply->string());                 // embstr
-print(reply);                           // "embstr", as redis-cli shows it
+println(reply->string());                 // embstr
+println(reply);                           // "embstr", as redis-cli shows it
 ```
 
 To read a `Reply`, use the method for the type you expect: `string()`, `int()`, `intOrNull()`, `double()`, `doubleOrNull()`, `bool()`, `bytes()`, `array()`, `strings()`, or `map()` (for name/value replies such as `HGETALL` and `CONFIG GET`). A reply that can't be read that way throws `RedisException`. `type()` gives its `ReplyType`, and `isNull()` and `isError()` check for those two cases.
@@ -112,7 +112,7 @@ Pipeline pipe = redis->pipeline();
 Reply visits = pipe->command("INCR", "visits");
 pipe->command("EXPIRE", "visits", "3600");
 pipe->exec();
-print(visits->int());
+println(visits->int());
 ```
 
 An error reply in a pipeline doesn't throw. Check `isError()`, or read the reply, which throws at that point.
@@ -167,7 +167,7 @@ while (true) {
 ```qiq
 Subscription news = redis->subscribe("news", "alerts");
 foreach (news as message) {
-    print(message->channel, message->payload());
+    println(message->channel, message->payload());
     if (message->payload() == "shutdown") {
         news->unsubscribe();            // from every channel: the loop ends
     }

@@ -5,14 +5,14 @@
 //
 //   Redis redis = Redis::connect("redis://localhost:6379");
 //   redis->set("greeting", "hello", ex: 60);
-//   print(redis->get("greeting"));          // hello
-//   print(redis->incr("visits"));           // 1, 2, 3, ...
+//   println(redis->get("greeting"));          // hello
+//   println(redis->incr("visits"));           // 1, 2, 3, ...
 //
 // Every command that has no method of its own can be sent with command(),
 // which returns the raw Reply:
 //
 //   Reply reply = redis->command("OBJECT", "ENCODING", "greeting");
-//   print(reply->string());                 // embstr
+//   println(reply->string());                 // embstr
 //
 // Server errors throw RedisException; a dropped or refused connection
 // throws NetworkException. Missing values are null: get() of a key that
@@ -1085,7 +1085,7 @@ final class Redis extends Commands {
     //   Reply visits = pipe->command("INCR", "visits");
     //   pipe->command("EXPIRE", "visits", "3600");
     //   pipe->exec();
-    //   print(visits->int());
+    //   println(visits->int());
     function pipeline(): Pipeline {
         return new Pipeline(fn(Buffer buffer) => this->exchange(buffer), false);
     }
@@ -1119,7 +1119,7 @@ final class Redis extends Commands {
     //
     //   Subscription news = redis->subscribe("news");
     //   foreach (news as message) {
-    //       print(message->channel, message->payload());
+    //       println(message->channel, message->payload());
     //   }
     function subscribe(string ...channels): Subscription {
         Subscription subscription = new Subscription(Wire::open(this->options));
